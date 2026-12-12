@@ -1,0 +1,196 @@
+cff-version: 1.2.0
+title: "least-perimeter: Zero-Dependency Rust Solver and Exact Optimality Certifier for Least-Perimeter Congressional Redistricting"
+message: "If you use this software or reference the generated districting benchmarks, please cite it using the metadata below."
+type: software
+version: "1.0.0"
+date-released: "2026-12-12"
+repository-code: "https://github.com/matt-w-horn/least-perimeter-rs"
+url: "https://github.com/matt-w-horn/least-perimeter-rs"
+license:
+  - MIT
+  - Apache-2.0
+authors:
+  - family-names: "Horn"
+    given-names: "Matt"
+abstract: >-
+  A zero-dependency, memory-safe (#![forbid(unsafe_code)]) Rust library and CLI
+  for computing least-perimeter U.S. Congressional district plans under strict
+  contiguity, ±0.1% population deviation, whole-county/municipality preservation,
+  and minimal county-split constraints, together with exact optimality
+  certification via planar dual-graph A*, BitSet512 branch-and-bound, and
+  combinatorial pigeonhole pruning.
+keywords:
+  - redistricting
+  - graph-partitioning
+  - combinatorial-optimization
+  - planar-dual-graphs
+  - rust
+  - computational-geometry
+references:
+  - type: article
+    title: "Political Districting to Minimize County Splits"
+    authors:
+      - family-names: "Shahmizad"
+        given-names: "Maral"
+      - family-names: "Buchanan"
+        given-names: "Austin"
+    journal: "Operations Research"
+    volume: 73
+    issue: 2
+    start: 752
+    end: 774
+    year: 2025
+    doi: "10.1287/opre.2023.0094"
+  - type: article
+    title: "Imposing Contiguity Constraints in Political Districting Models"
+    authors:
+      - family-names: "Validi"
+        given-names: "Hamidreza"
+      - family-names: "Buchanan"
+        given-names: "Austin"
+      - family-names: "Lykhovyd"
+        given-names: "Eugene"
+    journal: "Operations Research"
+    volume: 70
+    issue: 2
+    start: 867
+    end: 892
+    year: 2022
+    doi: "10.1287/opre.2021.2141"
+  - type: article
+    title: "Recombination: A Family of Markov Chains for Redistricting"
+    authors:
+      - family-names: "DeFord"
+        given-names: "Daryl"
+      - family-names: "Duchin"
+        given-names: "Moon"
+      - family-names: "Solomon"
+        given-names: "Justin"
+    journal: "Harvard Data Science Review"
+    volume: 3
+    issue: 1
+    year: 2021
+    doi: "10.1162/99608f92.eb30390f"
+  - type: article
+    title: "Algorithms for geodesics"
+    authors:
+      - family-names: "Karney"
+        given-names: "Charles F. F."
+    journal: "Journal of Geodesy"
+    volume: 87
+    issue: 1
+    start: 43
+    end: 55
+    year: 2013
+    doi: "10.1007/s00190-012-0578-z"
+  - type: article
+    title: "Algorithm for solution of a problem of maximum flow in networks with power estimation"
+    authors:
+      - family-names: "Dinic"
+        given-names: "E. A."
+    journal: "Soviet Mathematics Doklady"
+    volume: 11
+    start: 1277
+    end: 1280
+    year: 1970
+  - type: article
+    title: "A Formal Basis for the Heuristic Determination of Minimum Cost Paths"
+    authors:
+      - family-names: "Hart"
+        given-names: "Peter E."
+      - family-names: "Nilsson"
+        given-names: "Nils J."
+      - family-names: "Raphael"
+        given-names: "Bertram"
+    journal: "IEEE Transactions on Systems Science and Cybernetics"
+    volume: 4
+    issue: 2
+    start: 100
+    end: 107
+    year: 1968
+    doi: "10.1109/tssc.1968.300136"
+  - type: article
+    title: "Optimization by Simulated Annealing"
+    authors:
+      - family-names: "Kirkpatrick"
+        given-names: "S."
+      - family-names: "Gelatt"
+        given-names: "C. D."
+        name-suffix: "Jr."
+      - family-names: "Vecchi"
+        given-names: "M. P."
+    journal: "Science"
+    volume: 220
+    issue: 4598
+    start: 671
+    end: 680
+    year: 1983
+    doi: "10.1126/science.220.4598.671"
+  - type: conference-paper
+    title: "Using Constraint Programming and Local Search Methods to Solve Vehicle Routing Problems"
+    authors:
+      - family-names: "Shaw"
+        given-names: "Paul"
+    collection-title: "Principles and Practice of Constraint Programming — CP98 (LNCS 1520)"
+    publisher:
+      name: "Springer"
+    start: 417
+    end: 431
+    year: 1998
+  - type: article
+    title: "Xorshift RNGs"
+    authors:
+      - family-names: "Marsaglia"
+        given-names: "George"
+    journal: "Journal of Statistical Software"
+    volume: 8
+    issue: 14
+    start: 1
+    end: 6
+    year: 2003
+    doi: "10.18637/jss.v008.i14"
+  - type: conference-paper
+    title: "Fast Splittable Pseudorandom Number Generators"
+    authors:
+      - family-names: "Steele"
+        given-names: "Guy L."
+        name-suffix: "Jr."
+      - family-names: "Lea"
+        given-names: "Doug"
+      - family-names: "Flood"
+        given-names: "Christine H."
+    collection-title: "Proceedings of the 2014 ACM International Conference on Object Oriented Programming Systems Languages & Applications (OOPSLA '14)"
+    start: 453
+    end: 472
+    year: 2014
+    doi: "10.1145/2660193.2660195"
+  - type: generic
+    title: "The FNV Non-Cryptographic Hash Algorithm"
+    authors:
+      - family-names: "Fowler"
+        given-names: "Glenn"
+      - family-names: "Noll"
+        given-names: "Landon Curt"
+      - family-names: "Vo"
+        given-names: "Kiem-Phong"
+    year: 1991
+    url: "http://www.isthe.com/chongo/tech/comp/fnv/"
+  - type: generic
+    title: "Least-Perimeter Redistricting Competition Rules"
+    authors:
+      - family-names: "Wasserman"
+        given-names: "David"
+    year: 2026
+    url: "https://docs.google.com/document/d/17kUsmMzgySYyJ4xTwX6voWUs9Lj_1-tQ0rFx-ziJbGM/edit?usp=sharing"
+  - type: software
+    title: "Dave's Redistricting App (DRA 2020)"
+    authors:
+      - name: "Dave's Redistricting Contributors"
+    url: "https://davesredistricting.org"
+    repository-code: "https://github.com/dra2020"
+  - type: dataset
+    title: "2020 Decennial Census P.L. 94-171 Redistricting Data and TIGER/Line Shapefiles"
+    authors:
+      - name: "U.S. Census Bureau"
+    year: 2021
+    url: "https://www.census.gov/programs-surveys/decennial-census/about/rdo/summary-files.html"

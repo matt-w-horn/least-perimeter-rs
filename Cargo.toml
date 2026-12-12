@@ -1,0 +1,59 @@
+[package]
+name = "least-perimeter"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.87"
+authors = ["Matt Horn"]
+description = "Zero-dependency Rust solver and exact optimality certifier for least-perimeter congressional redistricting."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/matt-w-horn/least-perimeter-rs"
+readme = "README.md"
+keywords = ["redistricting", "graph-partitioning", "optimization", "gis", "algorithms"]
+categories = ["algorithms", "mathematics", "science", "command-line-utilities"]
+
+[lib]
+name = "least_perimeter"
+path = "src/lib.rs"
+
+[[bin]]
+name = "least-perimeter"
+path = "src/main.rs"
+
+[dependencies]
+# Intentionally zero external dependencies (pure Rust standard library).
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+# Deliberate allows for tight numeric & combinatorial graph code:
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+module_name_repetitions = "allow"
+similar_names = "allow"
+many_single_char_names = "allow"
+suboptimal_flops = "allow"
+significant_drop_tightening = "allow"
