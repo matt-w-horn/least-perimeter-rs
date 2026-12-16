@@ -142,6 +142,78 @@ pub fn write_dra_csv(
     Ok(())
 }
 
+/// Loads a DRA precinct assignment CSV (`GEOID20,District`, 1-based districts) and aligns it
+/// with `geoids`, returning a 0-based `Vec<usize>` assignment of length `geoids.len()`.
+///
+/// # Errors
+///
+/// Returns [`SolverError::Io`] if the file cannot be read, or [`SolverError::ValidationFailed`]
+/// if rows are malformed, district IDs are outside `1..=seats`, or any GEOID is missing.
+pub fn load_dra_csv(path: impl AsRef<Path>, geoids: &[String], seats: usize) -> Result<Vec<usize>> {
+    let path = path.as_ref();
+    let content = fs::read_to_string(path).map_err(|e| SolverError::io(path, e))?;
+    let mut gid_to_idx = std::collections::HashMap::with_capacity(geoids.len());
+    for (idx, gid) in geoids.iter().enumerate() {
+        gid_to_idx.insert(gid.as_str(), idx);
+    }
+    let mut assign = vec![usize::MAX; geoids.len()];
+    let mut filled = 0usize;
+    for (line_no, raw_line) in content.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line_no == 0
+            && (line.starts_with("GEOID") || line.to_ascii_lowercase().contains("district"))
+        {
+            continue;
+        }
+        let mut parts = line.split(',');
+        let Some(gid) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let Some(dist_raw) = parts.next().map(str::trim) else {
+            return Err(SolverError::ValidationFailed(format!(
+                "malformed CSV row {} in {}: '{line}'",
+                line_no + 1,
+                path.display()
+            )));
+        };
+        if let Some(&idx) = gid_to_idx.get(gid) {
+            let d1: usize = dist_raw.parse().map_err(|_| {
+                SolverError::ValidationFailed(format!(
+                    "invalid district integer '{dist_raw}' at row {} in {}",
+                    line_no + 1,
+                    path.display()
+                ))
+            })?;
+            if d1 == 0 || d1 > seats {
+                return Err(SolverError::ValidationFailed(format!(
+                    "district {d1} out of range 1..={seats} for GEOID {gid} in {}",
+                    path.display()
+                )));
+            }
+            if assign[idx] != usize::MAX {
+                return Err(SolverError::ValidationFailed(format!(
+                    "duplicate GEOID {gid} at row {} in {}",
+                    line_no + 1,
+                    path.display()
+                )));
+            }
+            filled += 1;
+            assign[idx] = d1 - 1;
+        }
+    }
+    if filled != geoids.len() {
+        return Err(SolverError::ValidationFailed(format!(
+            "warm-start CSV {} covered {filled}/{} graph GEOIDs",
+            path.display(),
+            geoids.len()
+        )));
+    }
+    Ok(assign)
+}
+
 /// Extracts a whole-county cluster subgraph (for Shahmizad–Buchanan cluster decomposition),
 /// automatically attaching any adjacent offshore water VTDs (`l1 == -1`).
 ///

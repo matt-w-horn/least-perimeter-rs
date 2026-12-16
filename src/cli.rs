@@ -25,6 +25,8 @@ pub struct CliOptions {
     pub graph_path: PathBuf,
     /// Optional input GEOIDs path (`metadata.json` or newline-delimited `.txt`).
     pub geoids_path: Option<PathBuf>,
+    /// Optional input warm-start DRA CSV file path.
+    pub init_csv: Option<PathBuf>,
     /// Optional output DRA CSV file path.
     pub out_csv: Option<PathBuf>,
     /// Optional cluster subset of Level-1 county/town indices.
@@ -55,12 +57,17 @@ pub fn usage_text() -> String {
            --rule3-threshold <MODE>       target (default) or min_pop\n\
            --threads <N>                  Worker threads (default: available parallelism)\n\
            --max-splits <S>               Explicit upper bound on Level-1 splits\n\
+           --init-csv <PATH>              Warm-start DRA CSV to polish and seed the pool\n\
+           --polish-only                  With --init-csv, run multi-trajectory LNS only\n\
            --out <PATH>                   Output DRA CSV path (GEOID20,District header)\n\
            --also-1split                  For 2-seat states, also solve a 1-split comparison\n\
            --seed <N>                     Deterministic PRNG seed (default: 42)\n\
            --relaxed-rule5                Relax strict Rule 5 sub-unit preservation\n\
            --pure-perimeter               Minimize perimeter under K - 1 ceiling\n\
            --deep                         Run deeper multi-restart SA search\n\
+           --ultra                        Enable high-compute multi-core search, 3-opt LNS, and deep proving\n\
+           --trials <N>                   Override multi-start trial count\n\
+           --lns-seconds <SECS>           Override per-plan LNS polish time limit in seconds\n\
            --prove                        Run exact Dual-A* / Pigeonhole B&B optimality certification\n\
            --dump-pool <PATH>             Export unique discovered districts to JSONL\n\
            --subset-l1 <c1,c2,...>        Restrict to a whole-county cluster (requires --sub-seats)\n\
@@ -89,12 +96,18 @@ fn parse_u64(raw: &str, flag: &str) -> Result<u64> {
         .map_err(|_| SolverError::InvalidCli(format!("invalid u64 '{raw}' for '{flag}'")))
 }
 
+fn parse_f64(raw: &str, flag: &str) -> Result<f64> {
+    raw.parse::<f64>()
+        .map_err(|_| SolverError::InvalidCli(format!("invalid float '{raw}' for '{flag}'")))
+}
+
 /// Parses command-line arguments (excluding `argv[0]`).
 ///
 /// # Errors
 ///
 /// Returns [`SolverError::InvalidCli`] or [`SolverError::InvalidConfig`] on malformed flags,
 /// missing required values, or inconsistent options.
+#[allow(clippy::too_many_lines)]
 pub fn parse_args(args: &[String]) -> Result<CliAction> {
     if args.is_empty() {
         return Err(SolverError::InvalidCli(
@@ -105,6 +118,7 @@ pub fn parse_args(args: &[String]) -> Result<CliAction> {
     let mut state: Option<String> = None;
     let mut graph_path: Option<PathBuf> = None;
     let mut geoids_path: Option<PathBuf> = None;
+    let mut init_csv: Option<PathBuf> = None;
     let mut out_csv: Option<PathBuf> = None;
     let mut subset_l1: Option<BTreeSet<usize>> = None;
     let mut sub_seats: Option<usize> = None;
@@ -118,6 +132,8 @@ pub fn parse_args(args: &[String]) -> Result<CliAction> {
             "-V" | "--version" => return Ok(CliAction::Version),
             "--graph" => graph_path = Some(PathBuf::from(next_arg(args, &mut i, arg)?)),
             "--geoids" => geoids_path = Some(PathBuf::from(next_arg(args, &mut i, arg)?)),
+            "--init-csv" => init_csv = Some(PathBuf::from(next_arg(args, &mut i, arg)?)),
+            "--polish-only" => config.polish_only = true,
             "--metric" => config.metric = next_arg(args, &mut i, arg)?.parse::<Metric>()?,
             "--rule3-threshold" => {
                 config.rule3_threshold = next_arg(args, &mut i, arg)?.parse::<Rule3Threshold>()?;
@@ -132,6 +148,16 @@ pub fn parse_args(args: &[String]) -> Result<CliAction> {
             "--relaxed-rule5" => config.strict_rule5 = false,
             "--pure-perimeter" => config.pure_perimeter = true,
             "--deep" => config.deep = true,
+            "--ultra" => {
+                config.ultra = true;
+                config.deep = true;
+            }
+            "--trials" => {
+                config.trials_override = Some(parse_usize(next_arg(args, &mut i, arg)?, arg)?);
+            }
+            "--lns-seconds" => {
+                config.lns_seconds = Some(parse_f64(next_arg(args, &mut i, arg)?, arg)?);
+            }
             "--prove" => config.prove = true,
             "--dump-pool" => {
                 config.dump_pool_path = Some(PathBuf::from(next_arg(args, &mut i, arg)?));
@@ -173,6 +199,11 @@ pub fn parse_args(args: &[String]) -> Result<CliAction> {
             "--subset-l1 and --sub-seats must be provided together".to_string(),
         ));
     }
+    if config.polish_only && init_csv.is_none() {
+        return Err(SolverError::InvalidCli(
+            "--polish-only requires --init-csv <PATH>".to_string(),
+        ));
+    }
     config.validate()?;
 
     let (label, resolved_graph, resolved_geoids, resolved_out) = match (state, graph_path) {
@@ -203,9 +234,9 @@ pub fn parse_args(args: &[String]) -> Result<CliAction> {
         }
     };
 
-    if resolved_out.is_some() && resolved_geoids.is_none() {
+    if (resolved_out.is_some() || init_csv.is_some()) && resolved_geoids.is_none() {
         return Err(SolverError::InvalidCli(
-            "--out requires --geoids (or <STATE> shorthand) to emit GEOID20 rows".to_string(),
+            "--out / --init-csv require --geoids (or <STATE> shorthand)".to_string(),
         ));
     }
 
@@ -213,6 +244,7 @@ pub fn parse_args(args: &[String]) -> Result<CliAction> {
         label,
         graph_path: resolved_graph,
         geoids_path: resolved_geoids,
+        init_csv,
         out_csv: resolved_out,
         subset_l1,
         sub_seats,

@@ -241,8 +241,16 @@ impl<'a> LineParser<'a> {
             })
     }
 
-    fn next_optional<T: FromStr>(&mut self) -> Option<T> {
-        self.tokens.next().and_then(|s| s.parse::<T>().ok())
+    fn next_optional<T: FromStr>(&mut self, field: &str) -> Result<Option<T>> {
+        let Some(tok) = self.tokens.next() else {
+            return Ok(None);
+        };
+        tok.parse::<T>()
+            .map(Some)
+            .map_err(|_| SolverError::InvalidGraphFormat {
+                line: self.line_no,
+                message: format!("failed to parse optional '{field}' from '{tok}'"),
+            })
     }
 }
 
@@ -459,7 +467,7 @@ fn read_l2_rows(
         let mut p = LineParser::new(line, *line_no);
         let p1: usize = p.next("l2_parent_l1")?;
         let cg: u8 = p.next("l2_is_contig")?;
-        let indiv: u8 = p.next_optional().unwrap_or(0);
+        let indiv: u8 = p.next_optional("l2_indivisible")?.unwrap_or(0);
         l2_parent_l1.push(p1);
         l2_is_contig.push(cg != 0);
         l2_indivisible.push(indiv != 0);
@@ -625,6 +633,40 @@ fn assign_macro_units(raw: &RawGraphData) -> Result<MacroAssignment> {
     })
 }
 
+fn read_waivers_trailer(
+    reader: &mut BufReader<File>,
+    line: &mut String,
+    line_no: &mut usize,
+    path: &Path,
+    n_l1: usize,
+) -> Result<Vec<bool>> {
+    let mut sole_link_waiver = vec![false; n_l1];
+    line.clear();
+    *line_no += 1;
+    let bytes = reader
+        .read_line(line)
+        .map_err(|e| SolverError::io(path, e))?;
+    if bytes > 0 {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.first() == Some(&"WAIVERS") && parts.len() >= 2 {
+            for tok in parts.iter().skip(2) {
+                let c: usize = tok.parse().map_err(|_| SolverError::InvalidGraphFormat {
+                    line: *line_no,
+                    message: format!("invalid WAIVERS county index '{tok}'"),
+                })?;
+                if c >= n_l1 {
+                    return Err(SolverError::InvalidGraphFormat {
+                        line: *line_no,
+                        message: format!("WAIVERS county index {c} out of range (n_l1={n_l1})"),
+                    });
+                }
+                sole_link_waiver[c] = true;
+            }
+        }
+    }
+    Ok(sole_link_waiver)
+}
+
 struct SubgraphL1Layout {
     n_l1: usize,
     n_l2: usize,
@@ -725,20 +767,8 @@ impl StateGraph {
             "TIGER dual edge",
         )?;
 
-        let mut sole_link_waiver = vec![false; hdr.n_l1];
-        line.clear();
-        if reader.read_line(&mut line).unwrap_or(0) > 0 {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.first() == Some(&"WAIVERS") && parts.len() >= 2 {
-                for tok in parts.iter().skip(2) {
-                    if let Ok(c) = tok.parse::<usize>() {
-                        if c < hdr.n_l1 {
-                            sole_link_waiver[c] = true;
-                        }
-                    }
-                }
-            }
-        }
+        let sole_link_waiver =
+            read_waivers_trailer(&mut reader, &mut line, &mut line_no, path, hdr.n_l1)?;
 
         let (n_dv, dual_xy, dual_edges) = match metric {
             Metric::TigerGeod => (hdr.n_dv_tiger, tig_dv_xy, tig_de),
@@ -1114,6 +1144,8 @@ impl StateGraph {
         let sn = sub_vtds.len();
         let mut new_l1 = vec![-1i32; sn];
         let mut next_g = 0usize;
+        let mut promoted_contig: Vec<bool> = Vec::new();
+        let mut promoted_indiv: Vec<bool> = Vec::new();
 
         let mut by_l2: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
         let mut unassigned: Vec<usize> = Vec::new();
@@ -1150,6 +1182,10 @@ impl StateGraph {
                 {
                     let gid = next_g as i32;
                     next_g += 1;
+                    let is_real_contig =
+                        self.l2_is_contig[*os as usize] && comp.len() == members.len();
+                    promoted_contig.push(is_real_contig);
+                    promoted_indiv.push(is_real_contig && self.l2_indivisible[*os as usize]);
                     for u in comp {
                         new_l1[u] = gid;
                     }
@@ -1178,6 +1214,8 @@ impl StateGraph {
         }
 
         let nl1 = next_g;
+        promoted_contig.resize(nl1, false);
+        promoted_indiv.resize(nl1, false);
         let new_l2 = new_l1.clone();
         SubgraphL1Layout {
             n_l1: nl1,
@@ -1185,8 +1223,8 @@ impl StateGraph {
             l1: new_l1,
             l2: new_l2,
             l2_parent_l1: (0..nl1).collect(),
-            l2_is_contig: vec![true; nl1],
-            l2_indivisible: vec![false; nl1],
+            l2_is_contig: promoted_contig,
+            l2_indivisible: promoted_indiv,
             sole_link_waiver: vec![true; nl1],
             l1_l2s: (0..nl1).map(|i| vec![i]).collect(),
         }
@@ -1434,6 +1472,42 @@ impl StateGraph {
             }
         }
         true
+    }
+
+    /// Checks exact DRA-graph contiguity of a single district `target_d`.
+    #[must_use]
+    pub fn district_is_contiguous(&self, assign: &[usize], target_d: usize) -> bool {
+        if assign.len() != self.n || target_d >= self.seats {
+            return false;
+        }
+        let mut total = 0usize;
+        let mut start = usize::MAX;
+        for (i, &d) in assign.iter().enumerate() {
+            if d == target_d {
+                total += 1;
+                if start == usize::MAX {
+                    start = i;
+                }
+            }
+        }
+        if total == 0 {
+            return false;
+        }
+        let mut vis = vec![false; self.n];
+        let mut stack = Vec::with_capacity(total.min(512));
+        vis[start] = true;
+        stack.push(start);
+        let mut seen = 1usize;
+        while let Some(u) = stack.pop() {
+            for e in &self.adj[u] {
+                if assign[e.to] == target_d && !vis[e.to] {
+                    vis[e.to] = true;
+                    seen += 1;
+                    stack.push(e.to);
+                }
+            }
+        }
+        seen == total
     }
 
     /// Runs a comprehensive 5-rule audit of a candidate VTD district assignment.

@@ -18,14 +18,16 @@ use crate::dual_cut::{
 };
 use crate::graph::StateGraph;
 use crate::micro_solver::{
-    carve_county_2way, carve_county_kway, lns_polish_full_plan, precompute_county_split_costs,
-    Carve2WayRequest, CarveCache, KWayPart,
+    carve_county_2way, carve_county_kway, lns_polish_full_plan_with_opts,
+    precompute_county_split_costs, Carve2WayRequest, CarveCache, KWayPart, LnsOptions,
 };
 use crate::rule3::{
-    solve_recursive_bisection_kway, solve_with_rule3_decomposition, DistrictPool, Rule3SolveOptions,
+    solve_recursive_bisection_kway_ex, solve_with_rule3_decomposition, DistrictPool,
+    Rule3SolveOptions,
 };
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomOrd};
 use std::time::Instant;
 
 /// Complete VTD-level redistricting plan returned by the solver.
@@ -73,6 +75,12 @@ pub struct MacroSolveOptions {
     pub also_1split: bool,
     /// Enable deeper multi-restart SA and wider candidate budgets.
     pub deep: bool,
+    /// Enable ultra high-compute search across all solver stages.
+    pub ultra: bool,
+    /// Optional explicit override for multi-start trial counts.
+    pub trials_override: Option<usize>,
+    /// Optional explicit per-plan LNS time limit in seconds.
+    pub lns_seconds: Option<f64>,
     /// Worker thread count (`>= 1`).
     pub threads: usize,
     /// Deterministic PRNG seed.
@@ -395,6 +403,7 @@ fn solve_2seat_zero_split(
     )
 }
 
+#[allow(clippy::too_many_lines)]
 fn search_2seat_1split_county(
     g: &StateGraph,
     c_split: usize,
@@ -412,9 +421,23 @@ fn search_2seat_1split_county(
         return;
     }
 
-    let n_borders = if opts.deep { 12usize } else { 3usize };
-    let dual_b_macro = if opts.deep { 500_000usize } else { 80_000usize };
-    let dual_b_micro = if opts.deep {
+    let n_borders = if opts.ultra {
+        24usize
+    } else if opts.deep {
+        12usize
+    } else {
+        3usize
+    };
+    let dual_b_macro = if opts.ultra {
+        1_500_000usize
+    } else if opts.deep {
+        500_000usize
+    } else {
+        80_000usize
+    };
+    let dual_b_micro = if opts.ultra {
+        1_200_000usize
+    } else if opts.deep {
         400_000usize
     } else {
         100_000usize
@@ -472,7 +495,13 @@ fn search_2seat_1split_county(
         }
     }
     macro_cands.sort_by(|a, b| a.cost.total_cmp(&b.cost));
-    macro_cands.truncate(if opts.deep { 6 } else { 2 });
+    macro_cands.truncate(if opts.ultra {
+        12
+    } else if opts.deep {
+        6
+    } else {
+        2
+    });
 
     for (mi, sol_r) in macro_cands.iter().enumerate() {
         if local_best.as_ref().is_some_and(|b| sol_r.cost >= b.0) {
@@ -532,6 +561,7 @@ fn solve_2seat_one_split(
     g: &StateGraph,
     opts: &MacroSolveOptions,
     cache: &CarveCache,
+    pool: Option<&DistrictPool>,
 ) -> Option<FullPlan> {
     let t1 = Instant::now();
     let threads = opts.threads.max(1);
@@ -553,13 +583,27 @@ fn solve_2seat_one_split(
     town_results.sort_by(|a, b| a.0.total_cmp(&b.0));
     let (_, best_town, mut assign) = town_results.into_iter().next()?;
 
-    let cut_m = lns_polish_full_plan(
+    let cut_m = lns_polish_full_plan_with_opts(
         g,
         &mut assign,
-        opts.strict_rule5,
-        if opts.deep { 20 } else { 10 },
-        opts.seed ^ 0xBEEF,
+        LnsOptions {
+            strict_rule5: opts.strict_rule5,
+            max_splits: opts.max_splits_override,
+            max_rounds: if opts.ultra {
+                500
+            } else if opts.deep {
+                20
+            } else {
+                10
+            },
+            limit_s: opts
+                .lns_seconds
+                .unwrap_or(if opts.ultra { 90.0 } else { 60.0 }),
+            ultra: opts.ultra,
+            seed: opts.seed ^ 0xBEEF,
+        },
         Some(cache),
+        pool,
     );
     let tot_m = g.total_perimeter(&assign);
     let mut sp_town = best_town;
@@ -574,9 +618,10 @@ fn solve_2seat_one_split(
     }
     if opts.verbose {
         println!(
-            "[2-Seat 1-Split] Best in {:.3}s (deep={}, threads={threads}) | cut={:.4} mi | total={:.4} mi | split_l1={sp_town}",
+            "[2-Seat 1-Split] Best in {:.3}s (deep={}, ultra={}, threads={threads}) | cut={:.4} mi | total={:.4} mi | split_l1={sp_town}",
             t1.elapsed().as_secs_f64(),
             opts.deep,
+            opts.ultra,
             cut_m / METERS_PER_MILE,
             tot_m / METERS_PER_MILE,
         );
@@ -609,7 +654,7 @@ pub fn solve_2seat_exact(
     let plan0 = solve_2seat_zero_split(g, opts, t0);
 
     let mut plan1 = if plan0.is_none() || opts.also_1split {
-        solve_2seat_one_split(g, opts, &cache)
+        solve_2seat_one_split(g, opts, &cache, pool)
     } else {
         None
     };
@@ -619,6 +664,9 @@ pub fn solve_2seat_exact(
             max_splits_override: Some(1),
             strict_rule5: opts.strict_rule5,
             deep: opts.deep,
+            ultra: opts.ultra,
+            trials_override: opts.trials_override,
+            lns_seconds: opts.lns_seconds,
             threads: opts.threads,
             seed: opts.seed ^ 0x3333,
             verbose: opts.verbose,
@@ -2645,7 +2693,7 @@ pub fn solve_0split_kseat_deep(
     std::thread::scope(|s| {
         for (tid, slot) in sa_slots.iter_mut().enumerate() {
             s.spawn(move || {
-                let mut rng = Rng::new(seed ^ ((tid as u64 + 1) * 0xd1b5_4a32_d192_ed03));
+                let mut rng = Rng::new(seed ^ (tid as u64 + 1).wrapping_mul(0xd1b5_4a32_d192_ed03));
                 for ch in 0..chains_per_thread {
                     if let Some(mut own) = run_0split_sa_chain(g, iters_per_chain, &mut rng) {
                         if is_valid_0split(g, &own) {
@@ -2762,9 +2810,27 @@ fn optimize_and_dedup_skeletons(
     t0: Instant,
 ) -> Vec<MacroSkeleton> {
     seeds_pool.sort_by(|a, b| compare_skeletons(a, b, opts.pure_perimeter));
-    let n_jobs = seeds_pool.len().min(if opts.deep { 160 } else { 80 });
-    let reps_per_seed = if opts.deep { 3 } else { 2 };
-    let sa_iters = if opts.deep { 350_000 } else { 120_000 };
+    let n_jobs = seeds_pool.len().min(if opts.ultra {
+        384
+    } else if opts.deep {
+        160
+    } else {
+        80
+    });
+    let reps_per_seed = if opts.ultra {
+        4
+    } else if opts.deep {
+        3
+    } else {
+        2
+    };
+    let sa_iters = if opts.ultra {
+        700_000
+    } else if opts.deep {
+        350_000
+    } else {
+        120_000
+    };
     let threads = opts.threads.max(1);
 
     let mut opt_slots: Vec<Vec<MacroSkeleton>> = vec![Vec::new(); threads];
@@ -2793,7 +2859,13 @@ fn optimize_and_dedup_skeletons(
 
     let mut optimized_skels: Vec<MacroSkeleton> = opt_slots.into_iter().flatten().collect();
     optimized_skels.sort_by(|a, b| compare_skeletons(a, b, opts.pure_perimeter));
-    let n_keep = if opts.deep { 70 } else { 30 };
+    let n_keep = if opts.ultra {
+        160
+    } else if opts.deep {
+        70
+    } else {
+        30
+    };
     let mut unique_skels: Vec<MacroSkeleton> = Vec::new();
     let mut seen_sigs: HashSet<Vec<u64>> = HashSet::new();
     for sk in optimized_skels {
@@ -2838,32 +2910,44 @@ fn realize_skeletons_parallel(
     t0: Instant,
 ) -> Vec<FullPlan> {
     let threads = opts.threads.max(1);
-    let micro_dual_b = if opts.deep { 200_000 } else { 120_000 };
-    let mut rel_slots: Vec<Vec<FullPlan>> = vec![Vec::new(); threads];
+    let micro_dual_b = if opts.ultra {
+        350_000
+    } else if opts.deep {
+        200_000
+    } else {
+        120_000
+    };
+    let next_idx = AtomicUsize::new(0);
+    let mut rel_slots: Vec<Vec<(usize, FullPlan)>> = vec![Vec::new(); threads];
     std::thread::scope(|s| {
-        for (tid, slot) in rel_slots.iter_mut().enumerate() {
-            s.spawn(move || {
-                for j in (tid..unique_skels.len()).step_by(threads) {
-                    if let Some(plan) = realize_macro_skeleton(
-                        g,
-                        &unique_skels[j],
-                        opts.strict_rule5,
-                        micro_dual_b,
-                        opts.seed ^ ((j as u64) * 55_555 + 17),
-                        Some(cache),
-                    ) {
-                        if let Some(pl) = pool {
-                            pl.record_plan(g, &plan.assign);
-                        }
-                        slot.push(plan);
+        for slot in &mut rel_slots {
+            let next_ref = &next_idx;
+            s.spawn(move || loop {
+                let j = next_ref.fetch_add(1, AtomOrd::Relaxed);
+                if j >= unique_skels.len() {
+                    break;
+                }
+                if let Some(plan) = realize_macro_skeleton(
+                    g,
+                    &unique_skels[j],
+                    opts.strict_rule5,
+                    micro_dual_b,
+                    opts.seed ^ ((j as u64) * 55_555 + 17),
+                    Some(cache),
+                ) {
+                    if let Some(pl) = pool {
+                        pl.record_plan(g, &plan.assign);
                     }
+                    slot.push((j, plan));
                 }
             });
         }
     });
 
-    let mut realized: Vec<FullPlan> = rel_slots.into_iter().flatten().collect();
-    realized.sort_by(|a, b| compare_plans(a, b, opts.pure_perimeter));
+    let mut indexed_realized: Vec<(usize, FullPlan)> = rel_slots.into_iter().flatten().collect();
+    indexed_realized
+        .sort_by(|a, b| compare_plans(&a.1, &b.1, opts.pure_perimeter).then_with(|| a.0.cmp(&b.0)));
+    let realized: Vec<FullPlan> = indexed_realized.into_iter().map(|(_, p)| p).collect();
     if opts.verbose {
         println!(
             "[Micro] Realized {}/{} valid VTD plans in {:.2}s | best pre-LNS total={:.3} mi (cut={:.3} mi)",
@@ -2886,36 +2970,69 @@ fn polish_plans_parallel(
     t0: Instant,
 ) -> Option<FullPlan> {
     let threads = opts.threads.max(1);
-    let n_polish = realized.len().min(if opts.deep { 16 } else { 10 });
-    let lns_rounds = if opts.deep { 18 } else { 12 };
-    let mut pol_slots: Vec<Vec<FullPlan>> = vec![Vec::new(); threads];
+    let n_polish = realized.len().min(if opts.ultra {
+        threads.clamp(16, 32)
+    } else if opts.deep {
+        16
+    } else {
+        10
+    });
+    let lns_rounds = if opts.ultra {
+        45
+    } else if opts.deep {
+        18
+    } else {
+        12
+    };
+    let limit_s = opts.lns_seconds.unwrap_or(if opts.ultra {
+        120.0
+    } else if g.seats >= 25 {
+        30.0
+    } else if g.seats >= 13 {
+        22.0
+    } else {
+        60.0
+    });
+    let next_pol = AtomicUsize::new(0);
+    let mut pol_slots: Vec<Vec<(usize, FullPlan)>> = vec![Vec::new(); threads];
     std::thread::scope(|s| {
-        for (tid, slot) in pol_slots.iter_mut().enumerate() {
-            s.spawn(move || {
-                for j in (tid..n_polish).step_by(threads) {
-                    let mut p = realized[j].clone();
-                    let new_cut = lns_polish_full_plan(
-                        g,
-                        &mut p.assign,
-                        opts.strict_rule5,
-                        lns_rounds,
-                        opts.seed ^ (j as u64 * 999_983),
-                        Some(cache),
-                    );
-                    p.cut_m = new_cut;
-                    p.total_perim_m = g.total_perimeter(&p.assign);
-                    p.l1_splits = g.count_l1_splits(&p.assign);
-                    if let Some(pl) = pool {
-                        pl.record_plan(g, &p.assign);
-                    }
-                    slot.push(p);
+        for slot in &mut pol_slots {
+            let next_ref = &next_pol;
+            s.spawn(move || loop {
+                let j = next_ref.fetch_add(1, AtomOrd::Relaxed);
+                if j >= n_polish {
+                    break;
                 }
+                let mut p = realized[j].clone();
+                let new_cut = lns_polish_full_plan_with_opts(
+                    g,
+                    &mut p.assign,
+                    LnsOptions {
+                        strict_rule5: opts.strict_rule5,
+                        max_splits: opts.max_splits_override,
+                        max_rounds: if opts.ultra { 1000 } else { lns_rounds },
+                        limit_s,
+                        ultra: opts.ultra,
+                        seed: opts.seed ^ (j as u64 * 999_983),
+                    },
+                    Some(cache),
+                    pool,
+                );
+                p.cut_m = new_cut;
+                p.total_perim_m = g.total_perimeter(&p.assign);
+                p.l1_splits = g.count_l1_splits(&p.assign);
+                if let Some(pl) = pool {
+                    pl.record_plan(g, &p.assign);
+                }
+                slot.push((j, p));
             });
         }
     });
 
-    let mut polished: Vec<FullPlan> = pol_slots.into_iter().flatten().collect();
-    polished.sort_by(|a, b| compare_plans(a, b, opts.pure_perimeter));
+    let mut indexed_pol: Vec<(usize, FullPlan)> = pol_slots.into_iter().flatten().collect();
+    indexed_pol
+        .sort_by(|a, b| compare_plans(&a.1, &b.1, opts.pure_perimeter).then_with(|| a.0.cmp(&b.0)));
+    let polished: Vec<FullPlan> = indexed_pol.into_iter().map(|(_, p)| p).collect();
 
     if opts.verbose {
         println!(
@@ -2934,6 +3051,33 @@ fn polish_plans_parallel(
     }
 
     polished.into_iter().next()
+}
+
+fn probe_whole_county_clusters(g: &StateGraph, opts: &MacroSolveOptions) -> bool {
+    let k = g.seats;
+    if opts.verbose {
+        println!(
+            "[Macro] Checking whole-county clusters (k=1..={})...",
+            k / 2
+        );
+    }
+    let mut found_cluster = false;
+    for ks in 1..=(k / 2) {
+        if let Some(sol) = check_whole_county_cluster(g, ks, opts.seed ^ (ks as u64 * 777)) {
+            if opts.verbose {
+                println!(
+                    "  [Cluster] FOUND whole-county cluster k={ks} | pop_A={} | cut={:.3} mi (proven={})",
+                    sol.pop_a,
+                    sol.cost / METERS_PER_MILE,
+                    sol.proven_optimal
+                );
+            }
+            found_cluster = true;
+        } else if opts.verbose {
+            println!("  [Cluster] k={ks}: no whole-county cluster found");
+        }
+    }
+    found_cluster
 }
 
 /// Full hierarchical solver for `K >= 3` states (e.g., Kansas, Iowa, Georgia, Texas, California).
@@ -2960,6 +3104,9 @@ pub fn solve_kseat_hierarchical(
             max_splits_override: opts.max_splits_override,
             strict_rule5: opts.strict_rule5,
             deep: opts.deep,
+            ultra: opts.ultra,
+            trials_override: opts.trials_override,
+            lns_seconds: opts.lns_seconds,
             threads,
             seed: opts.seed,
             verbose: opts.verbose,
@@ -2972,30 +3119,8 @@ pub fn solve_kseat_hierarchical(
     let split_est = precompute_county_split_costs(g, threads, opts.seed);
     let cache = CarveCache::new();
 
-    let mut found_cluster = false;
-    if opts.max_splits_override.is_none() && k <= 6 {
-        if opts.verbose {
-            println!(
-                "[Macro] Checking whole-county clusters (k=1..={})...",
-                k / 2
-            );
-        }
-        for ks in 1..=(k / 2) {
-            if let Some(sol) = check_whole_county_cluster(g, ks, opts.seed ^ (ks as u64 * 777)) {
-                if opts.verbose {
-                    println!(
-                        "  [Cluster] FOUND whole-county cluster k={ks} | pop_A={} | cut={:.3} mi (proven={})",
-                        sol.pop_a,
-                        sol.cost / METERS_PER_MILE,
-                        sol.proven_optimal
-                    );
-                }
-                found_cluster = true;
-            } else if opts.verbose {
-                println!("  [Cluster] k={ks}: no whole-county cluster found");
-            }
-        }
-    }
+    let found_cluster =
+        opts.max_splits_override.is_none() && k <= 6 && probe_whole_county_clusters(g, opts);
 
     if !opts.pure_perimeter && opts.max_splits_override.is_none() && found_cluster {
         if let Some(p0) = solve_0split_kseat_deep(g, opts.deep, threads, opts.seed, opts.verbose) {
@@ -3013,11 +3138,17 @@ pub fn solve_kseat_hierarchical(
             k - 1
         }
     });
-    let n_seed_trials = if opts.deep { 1200 } else { 500 };
+    let n_seed_trials = if opts.ultra {
+        3600
+    } else if opts.deep {
+        1200
+    } else {
+        500
+    };
     if opts.verbose {
         println!(
-            "[Macro] Target max L1 splits = {max_splits} (K={k}, pure_perimeter={}, deep={}), building initial macro seeds...",
-            opts.pure_perimeter, opts.deep
+            "[Macro] Target max L1 splits = {max_splits} (K={k}, pure_perimeter={}, deep={}, ultra={}), building initial macro seeds...",
+            opts.pure_perimeter, opts.deep, opts.ultra
         );
     }
 
@@ -3034,11 +3165,19 @@ pub fn solve_kseat_hierarchical(
     let unique_skels = optimize_and_dedup_skeletons(g, &split_est, raw_skels, max_splits, opts, t0);
     let mut realized = realize_skeletons_parallel(g, &unique_skels, opts, &cache, pool, t0);
 
-    if realized.is_empty() || k >= 7 {
-        if let Some(rb) = solve_recursive_bisection_kway(
+    if realized.is_empty() || k >= 7 || opts.ultra {
+        let rb_lns_s = if realized.is_empty() {
+            opts.lns_seconds
+        } else {
+            Some(0.0)
+        };
+        if let Some(rb) = solve_recursive_bisection_kway_ex(
             g,
             opts.strict_rule5,
             opts.deep,
+            opts.ultra,
+            opts.trials_override,
+            rb_lns_s,
             threads,
             opts.seed ^ 0x55aa_55aa,
             pool,
@@ -3053,6 +3192,7 @@ pub fn solve_kseat_hierarchical(
                     );
                 }
                 realized.push(rb);
+                realized.sort_by(|a, b| compare_plans(a, b, opts.pure_perimeter));
             }
         }
     }

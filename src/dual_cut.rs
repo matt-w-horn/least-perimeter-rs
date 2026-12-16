@@ -551,11 +551,85 @@ fn update_best_if_feasible(prob: &SubProblem, side: &[u8], best: &mut Option<Cut
     }
 }
 
+#[inline]
+fn is_boundary_node(prob: &SubProblem, side: &[u8], u: usize) -> bool {
+    prob.pinned[u] < 0 && prob.adj[u].iter().any(|&(v, _)| side[v] != side[u])
+}
+
+#[inline]
+fn sync_boundary_node(
+    prob: &SubProblem,
+    side: &[u8],
+    u: usize,
+    bnd: &mut Vec<usize>,
+    bnd_pos: &mut [usize],
+) {
+    let want = is_boundary_node(prob, side, u);
+    let pos = bnd_pos[u];
+    if want && pos == usize::MAX {
+        bnd_pos[u] = bnd.len();
+        bnd.push(u);
+    } else if !want && pos != usize::MAX {
+        bnd.swap_remove(pos);
+        if pos < bnd.len() {
+            bnd_pos[bnd[pos]] = pos;
+        }
+        bnd_pos[u] = usize::MAX;
+    }
+}
+
+/// Exact sufficient O(deg^2) local contiguity certificate:
+/// if all `old_s`-neighbors of `u` form a single connected component within `u`'s 1-hop
+/// neighborhood (and `u` is not needed to satisfy external touch constraints), then removing `u`
+/// from `old_s` cannot disconnect `old_s`. Returns `false` conservatively when uncertain.
+#[inline]
+fn local_removal_keeps_connected(prob: &SubProblem, side: &[u8], u: usize, old_s: u8) -> bool {
+    if (old_s == 0 && prob.require_touch_a && prob.touches_a[u])
+        || (old_s == 1 && prob.require_touch_b && prob.touches_b[u])
+    {
+        return false;
+    }
+    let mut nbrs = [0usize; 32];
+    let mut k = 0usize;
+    for &(v, _) in &prob.adj[u] {
+        if side[v] == old_s {
+            if k >= 32 {
+                return false;
+            }
+            nbrs[k] = v;
+            k += 1;
+        }
+    }
+    if k == 0 {
+        return false;
+    }
+    if k == 1 {
+        return true;
+    }
+    let mut vis = 1u32;
+    let mut stack = 1u32;
+    while stack != 0 {
+        let i = stack.trailing_zeros() as usize;
+        stack &= stack - 1;
+        let vi = nbrs[i];
+        for (j, &vj) in nbrs.iter().enumerate().take(k) {
+            let bit = 1u32 << j;
+            if (vis & bit) == 0 && prob.adj[vi].iter().any(|&(w, _)| w == vj) {
+                vis |= bit;
+                stack |= bit;
+            }
+        }
+    }
+    let full = if k == 32 { u32::MAX } else { (1u32 << k) - 1 };
+    vis == full
+}
+
 fn run_primal_sa_pass(
     prob: &SubProblem,
     side: &mut [u8],
     pop_a: &mut i64,
     iters: usize,
+    temp_scale: f64,
     rng: &mut Rng,
     best: &mut Option<CutSolution>,
 ) {
@@ -565,27 +639,27 @@ fn run_primal_sa_pass(
 
     let avg_edge = average_edge_weight(prob);
     let pen_per_person = (avg_edge / 200.0).max(5.0);
-    let t_start = avg_edge * 2.5;
+    let t_start = avg_edge * 2.5 * temp_scale;
     let t_end = avg_edge * 0.002;
 
     let mut bnd = Vec::with_capacity(m);
+    let mut bnd_pos = vec![usize::MAX; m];
+    for (u, slot) in bnd_pos.iter_mut().enumerate().take(m) {
+        if is_boundary_node(prob, side, u) {
+            *slot = bnd.len();
+            bnd.push(u);
+        }
+    }
     let mut cnt_a = count_side(side, 0);
     let mut cnt_b = m - cnt_a;
 
     for iter in 0..iters {
-        let frac = (iter as f64) / (iters.max(1) as f64);
-        let temp = t_start * (t_end / t_start).powf(frac);
-        let pen = pen_per_person * (0.2 + 8.0 * frac * frac);
-
-        bnd.clear();
-        for u in 0..m {
-            if prob.pinned[u] < 0 && prob.adj[u].iter().any(|&(v, _)| side[v] != side[u]) {
-                bnd.push(u);
-            }
-        }
         if bnd.is_empty() {
             break;
         }
+        let frac = (iter as f64) / (iters.max(1) as f64);
+        let temp = t_start * (t_end / t_start).powf(frac);
+        let pen = pen_per_person * (0.2 + 8.0 * frac * frac);
 
         let u = bnd[rng.next_usize(bnd.len())];
         let old_s = side[u];
@@ -607,11 +681,14 @@ fn run_primal_sa_pass(
             continue;
         }
 
+        let fast_ok = local_removal_keeps_connected(prob, side, u, old_s);
         side[u] = new_s;
-        let new_cnt_old = if old_s == 0 { cnt_a - 1 } else { cnt_b - 1 };
-        if !prob.check_side_valid(side, old_s, new_cnt_old) {
-            side[u] = old_s;
-            continue;
+        if !fast_ok {
+            let new_cnt_old = if old_s == 0 { cnt_a - 1 } else { cnt_b - 1 };
+            if !prob.check_side_valid(side, old_s, new_cnt_old) {
+                side[u] = old_s;
+                continue;
+            }
         }
 
         *pop_a = new_pop_a;
@@ -623,6 +700,11 @@ fn run_primal_sa_pass(
         } else {
             cnt_a -= 1;
             cnt_b += 1;
+        }
+
+        sync_boundary_node(prob, side, u, &mut bnd, &mut bnd_pos);
+        for &(v, _) in &prob.adj[u] {
+            sync_boundary_node(prob, side, v, &mut bnd, &mut bnd_pos);
         }
 
         if cur_viol == 0 && best.as_ref().is_none_or(|b| cur_cost + 1e-6 < b.cost) {
@@ -735,13 +817,15 @@ fn repair_primal_feasibility(
     }
 }
 
-/// Multi-start primal 2-way solver:
-/// 1. Directional geometric sweep and BFS-growth seeds from external borders.
-/// 2. Boundary-flip simulated annealing with exact contiguity checks and feasibility repair.
-/// 3. Deterministic 1-flip, 2-swap, and Dinic zero-population min-cut polish.
+/// Multi-start primal 2-way solver with optional warm-start seam annealing:
+/// 1. Optional warm-start restarts starting directly from `init_side` at varied temperatures.
+/// 2. Directional geometric sweep and BFS-growth seeds from external borders.
+/// 3. O(1)-boundary simulated annealing with local-cutpoint contiguity fast path and repair.
+/// 4. Deterministic 1-flip, 2-swap, and Dinic zero-population min-cut polish.
 #[must_use]
-pub fn solve_primal_2way(
+pub fn solve_primal_2way_with_init(
     prob: &SubProblem,
+    init_side: Option<&[u8]>,
     restarts: usize,
     iters_per_restart: usize,
     seed: u64,
@@ -753,36 +837,80 @@ pub fn solve_primal_2way(
     let mut rng = Rng::new(seed);
     let mut best: Option<CutSolution> = None;
     let seed_starts = collect_primal_seed_starts(prob);
-    if seed_starts.is_empty() {
-        return None;
-    }
 
     let target_mid = i64::midpoint(prob.lo_a, prob.hi_a);
     let total_restarts = restarts.max(1);
 
-    for r in 0..total_restarts {
-        let start = if r < seed_starts.len() {
-            seed_starts[r]
+    let warm_restarts = init_side.map_or(0, |init| {
+        if init.len() == prob.m {
+            update_best_if_feasible(prob, init, &mut best);
+            (total_restarts / 3).max(2).min(total_restarts)
         } else {
-            seed_starts[rng.next_usize(seed_starts.len())]
-        };
-        let (mut side, mut pop_a) =
-            grow_initial_side_a(prob, start, r % 2 == 1, target_mid, &mut rng);
-        run_primal_sa_pass(
-            prob,
-            &mut side,
-            &mut pop_a,
-            iters_per_restart,
-            &mut rng,
-            &mut best,
-        );
-        repair_primal_feasibility(prob, &mut side, &mut pop_a, &mut best);
+            0
+        }
+    });
+
+    if let Some(init) = init_side {
+        for wr in 0..warm_restarts {
+            let mut side = init.to_vec();
+            let mut pop_a: i64 = (0..prob.m)
+                .filter(|&u| side[u] == 0)
+                .map(|u| prob.pop[u])
+                .sum();
+            let t_scale = if wr % 2 == 0 { 0.6 } else { 1.35 };
+            run_primal_sa_pass(
+                prob,
+                &mut side,
+                &mut pop_a,
+                iters_per_restart,
+                t_scale,
+                &mut rng,
+                &mut best,
+            );
+            repair_primal_feasibility(prob, &mut side, &mut pop_a, &mut best);
+        }
+    }
+
+    if !seed_starts.is_empty() {
+        for r in 0..(total_restarts.saturating_sub(warm_restarts)) {
+            let start = if r < seed_starts.len() {
+                seed_starts[r]
+            } else {
+                seed_starts[rng.next_usize(seed_starts.len())]
+            };
+            let (mut side, mut pop_a) =
+                grow_initial_side_a(prob, start, r % 2 == 1, target_mid, &mut rng);
+            run_primal_sa_pass(
+                prob,
+                &mut side,
+                &mut pop_a,
+                iters_per_restart,
+                1.0,
+                &mut rng,
+                &mut best,
+            );
+            repair_primal_feasibility(prob, &mut side, &mut pop_a, &mut best);
+        }
     }
 
     if let Some(ref mut sol) = best {
         greedy_polish_2way(prob, sol);
     }
     best
+}
+
+/// Multi-start primal 2-way solver:
+/// 1. Directional geometric sweep and BFS-growth seeds from external borders.
+/// 2. Boundary-flip simulated annealing with exact contiguity checks and feasibility repair.
+/// 3. Deterministic 1-flip, 2-swap, and Dinic zero-population min-cut polish.
+#[must_use]
+pub fn solve_primal_2way(
+    prob: &SubProblem,
+    restarts: usize,
+    iters_per_restart: usize,
+    seed: u64,
+) -> Option<CutSolution> {
+    solve_primal_2way_with_init(prob, None, restarts, iters_per_restart, seed)
 }
 
 fn try_greedy_1flips(prob: &SubProblem, sol: &mut CutSolution, bnd: &[usize]) -> bool {
@@ -2024,6 +2152,397 @@ fn contract_dual_chains(n_dv: usize, raw_de: &[DualEdgeTuple]) -> (usize, Vec<Du
     (cnt_dv, out)
 }
 
+/// Contracts a [`SubProblem`] by merging groups according to `map: &[usize]` (`0..prob.m -> 0..coarse_m`).
+///
+/// Every coarse supernode should be connected in `prob.adj` and not merge conflicting pins
+/// (`pinned == 0` with `pinned == 1`). Any valid 2-way cut of the contracted problem expands
+/// directly to a valid cut of `prob` with identical cut length.
+fn contract_subproblem(prob: &SubProblem, map: &[usize], coarse_m: usize) -> SubProblem {
+    let mut pop = vec![0i64; coarse_m];
+    let mut ext_w_a = vec![0.0f64; coarse_m];
+    let mut ext_w_b = vec![0.0f64; coarse_m];
+    let mut touches_a = vec![false; coarse_m];
+    let mut touches_b = vec![false; coarse_m];
+    let mut pinned = vec![-1i8; coarse_m];
+    let mut wx = vec![0.0f64; coarse_m];
+    let mut wy = vec![0.0f64; coarse_m];
+    let mut sx = vec![0.0f64; coarse_m];
+    let mut sy = vec![0.0f64; coarse_m];
+    let mut cnt = vec![0usize; coarse_m];
+
+    for u in 0..prob.m {
+        let cu = map[u];
+        let p = prob.pop[u];
+        pop[cu] += p;
+        ext_w_a[cu] += prob.ext_w_a[u];
+        ext_w_b[cu] += prob.ext_w_b[u];
+        touches_a[cu] |= prob.touches_a[u];
+        touches_b[cu] |= prob.touches_b[u];
+        if prob.pinned[u] >= 0 {
+            debug_assert!(
+                pinned[cu] < 0 || pinned[cu] == prob.pinned[u],
+                "contract_subproblem merged conflicting pins"
+            );
+            pinned[cu] = prob.pinned[u];
+        }
+        wx[cu] += prob.cx[u] * (p as f64);
+        wy[cu] += prob.cy[u] * (p as f64);
+        sx[cu] += prob.cx[u];
+        sy[cu] += prob.cy[u];
+        cnt[cu] += 1;
+    }
+
+    let mut cx = vec![0.0f64; coarse_m];
+    let mut cy = vec![0.0f64; coarse_m];
+    for cu in 0..coarse_m {
+        if pop[cu] > 0 {
+            cx[cu] = wx[cu] / (pop[cu] as f64);
+            cy[cu] = wy[cu] / (pop[cu] as f64);
+        } else if cnt[cu] > 0 {
+            cx[cu] = sx[cu] / (cnt[cu] as f64);
+            cy[cu] = sy[cu] / (cnt[cu] as f64);
+        }
+    }
+
+    let mut pair_w: BTreeMap<(usize, usize), f64> = BTreeMap::new();
+    for u in 0..prob.m {
+        let cu = map[u];
+        for &(v, w) in &prob.adj[u] {
+            if u < v {
+                let cv = map[v];
+                if cu != cv {
+                    *pair_w.entry((cu.min(cv), cu.max(cv))).or_insert(0.0) += w;
+                }
+            }
+        }
+    }
+    let mut adj = vec![Vec::new(); coarse_m];
+    for ((a, b), w) in pair_w {
+        adj[a].push((b, w));
+        adj[b].push((a, w));
+    }
+
+    let mut dv_map = vec![usize::MAX; prob.n_dv];
+    let mut next_dv = 0usize;
+    let mut raw_de: Vec<DualEdgeTuple> = Vec::new();
+    for &(d1, d2, lf, rf, w) in &prob.dual_edges {
+        let nlf = if lf >= 0 { map[lf as usize] as i32 } else { lf };
+        let nrf = if rf >= 0 { map[rf as usize] as i32 } else { rf };
+        if nlf == nrf || (nlf < 0 && nrf < 0) {
+            continue;
+        }
+        if dv_map[d1] == usize::MAX {
+            dv_map[d1] = next_dv;
+            next_dv += 1;
+        }
+        if dv_map[d2] == usize::MAX {
+            dv_map[d2] = next_dv;
+            next_dv += 1;
+        }
+        raw_de.push((dv_map[d1], dv_map[d2], nlf, nrf, w));
+    }
+    let (n_dv, dual_edges) = contract_dual_chains(next_dv, &raw_de);
+
+    SubProblem {
+        m: coarse_m,
+        pop,
+        total_pop: prob.total_pop,
+        lo_a: prob.lo_a,
+        hi_a: prob.hi_a,
+        adj,
+        ext_w_a,
+        ext_w_b,
+        touches_a,
+        touches_b,
+        require_touch_a: prob.require_touch_a,
+        require_touch_b: prob.require_touch_b,
+        pinned,
+        cx,
+        cy,
+        n_dv,
+        dual_edges,
+    }
+}
+
+fn build_corridor_map(
+    prob: &SubProblem,
+    side: &[u8],
+    max_free: usize,
+) -> Option<(Vec<usize>, Vec<i8>, usize)> {
+    let mut dist = vec![usize::MAX; prob.m];
+    let mut q = VecDeque::new();
+    for u in 0..prob.m {
+        let su = side[u];
+        let on_seam = prob.adj[u].iter().any(|&(v, _)| side[v] != su)
+            || (su == 0 && prob.ext_w_b[u] > 0.0)
+            || (su == 1 && prob.ext_w_a[u] > 0.0);
+        if on_seam {
+            dist[u] = 0;
+            q.push_back(u);
+        }
+    }
+    if q.is_empty() {
+        return None;
+    }
+    while let Some(u) = q.pop_front() {
+        let nd = dist[u] + 1;
+        if nd > 10 {
+            continue;
+        }
+        for &(v, _) in &prob.adj[u] {
+            if dist[v] == usize::MAX {
+                dist[v] = nd;
+                q.push_back(v);
+            }
+        }
+    }
+
+    let mut chosen_r: Option<usize> = None;
+    for r in 0..=10 {
+        let cnt = dist.iter().filter(|&&d| d <= r).count();
+        if cnt <= max_free {
+            chosen_r = Some(r);
+        } else {
+            break;
+        }
+    }
+
+    let mut map = vec![usize::MAX; prob.m];
+    let mut extra_pin: Vec<i8> = Vec::new();
+    let mut next_id = 0usize;
+    if let Some(r) = chosen_r {
+        for u in 0..prob.m {
+            if dist[u] <= r {
+                map[u] = next_id;
+                extra_pin.push(-1);
+                next_id += 1;
+            }
+        }
+    } else {
+        // Long seam (> max_free nodes at dist == 0): keep up to max_free seam nodes uncontracted.
+        for u in 0..prob.m {
+            if dist[u] == 0 && next_id < max_free {
+                map[u] = next_id;
+                extra_pin.push(-1);
+                next_id += 1;
+            }
+        }
+    }
+    if next_id == 0 || next_id >= prob.m {
+        return None;
+    }
+
+    let mut comp_q = VecDeque::new();
+    for start in 0..prob.m {
+        if map[start] != usize::MAX {
+            continue;
+        }
+        let s = side[start];
+        let cid = next_id;
+        next_id += 1;
+        extra_pin.push(s as i8);
+        map[start] = cid;
+        comp_q.push_back(start);
+        while let Some(u) = comp_q.pop_front() {
+            for &(v, _) in &prob.adj[u] {
+                if map[v] == usize::MAX && side[v] == s {
+                    map[v] = cid;
+                    comp_q.push_back(v);
+                }
+            }
+        }
+    }
+
+    if next_id >= prob.m || next_id > 360 {
+        return None;
+    }
+    Some((map, extra_pin, next_id))
+}
+
+/// Discrete geodesic active-contour polish for large 2-way subproblems (`m > 360`).
+///
+/// Contracts the interior regions far from the current seam into pinned supernodes so the
+/// seam corridor (`<= 300` nodes) fits inside exact planar [`solve_dual_astar`], then lifts
+/// and re-centers for up to 3 iterations.
+#[must_use]
+pub fn polish_seam_corridor_dual_astar(
+    prob: &SubProblem,
+    init: &CutSolution,
+    da_budget: usize,
+) -> CutSolution {
+    let mut cur = init.clone();
+    if prob.m <= 360 || prob.dual_edges.is_empty() || da_budget == 0 {
+        return cur;
+    }
+
+    for _pass in 0..3 {
+        let Some((map, extra_pin, coarse_m)) = build_corridor_map(prob, &cur.side, 300) else {
+            break;
+        };
+        let mut cprob = contract_subproblem(prob, &map, coarse_m);
+        for (cid, &ep) in extra_pin.iter().enumerate() {
+            if ep >= 0 {
+                cprob.pinned[cid] = ep;
+            }
+        }
+        let mut c_side = vec![0u8; coarse_m];
+        for u in 0..prob.m {
+            c_side[map[u]] = cur.side[u];
+        }
+        let Some(c_pa) = cprob.is_feasible(&c_side) else {
+            break;
+        };
+        let c_init = CutSolution {
+            cost: cprob.eval_cost(&c_side),
+            side: c_side,
+            pop_a: c_pa,
+            proven_optimal: false,
+        };
+        let Some(csol) = solve_dual_astar(&cprob, Some(c_init), da_budget) else {
+            break;
+        };
+
+        let mut lifted = vec![0u8; prob.m];
+        for u in 0..prob.m {
+            lifted[u] = csol.side[map[u]];
+        }
+        let Some(pa) = prob.is_feasible(&lifted) else {
+            break;
+        };
+        let mut cand = CutSolution {
+            cost: prob.eval_cost(&lifted),
+            side: lifted,
+            pop_a: pa,
+            proven_optimal: false,
+        };
+        greedy_polish_2way(prob, &mut cand);
+        if cand.cost + 1e-6 < cur.cost {
+            cur = cand;
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+fn heavy_edge_coarsen_once(prob: &SubProblem) -> Option<(SubProblem, Vec<usize>)> {
+    let max_pair_pop = (prob.total_pop / 24).max(1);
+    let mut edges: Vec<(f64, usize, usize)> = Vec::new();
+    for u in 0..prob.m {
+        for &(v, w) in &prob.adj[u] {
+            if u < v
+                && (prob.pinned[u] < 0 || prob.pinned[v] < 0 || prob.pinned[u] == prob.pinned[v])
+                && prob.pop[u] + prob.pop[v] <= max_pair_pop
+            {
+                let denom = ((prob.pop[u].max(1) as f64) * (prob.pop[v].max(1) as f64)).sqrt();
+                edges.push((w / denom, u, v));
+            }
+        }
+    }
+    edges.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    let mut matched = vec![false; prob.m];
+    let mut map = vec![usize::MAX; prob.m];
+    let mut next_id = 0usize;
+    let mut merged = 0usize;
+    for &(_, u, v) in &edges {
+        if !matched[u] && !matched[v] {
+            matched[u] = true;
+            matched[v] = true;
+            map[u] = next_id;
+            map[v] = next_id;
+            next_id += 1;
+            merged += 1;
+        }
+    }
+    if merged == 0 {
+        return None;
+    }
+    for slot in &mut map {
+        if *slot == usize::MAX {
+            *slot = next_id;
+            next_id += 1;
+        }
+    }
+    Some((contract_subproblem(prob, &map, next_id), map))
+}
+
+/// Multi-level 2-way cut solver combining heavy-edge coarsening, warm-started primal SA,
+/// exact planar [`solve_dual_astar`], and [`polish_seam_corridor_dual_astar`].
+#[must_use]
+pub fn solve_multilevel_2way(
+    prob: &SubProblem,
+    init_side: Option<&[u8]>,
+    restarts: usize,
+    iters: usize,
+    da_budget: usize,
+    da_cap: usize,
+    seed: u64,
+) -> Option<CutSolution> {
+    let mut best = solve_primal_2way_with_init(prob, init_side, restarts, iters, seed);
+
+    if prob.m <= da_cap && da_budget > 0 {
+        if let Some(da_sol) = solve_dual_astar(prob, best.clone(), da_budget) {
+            if best.as_ref().is_none_or(|b| da_sol.cost + 1e-6 < b.cost) {
+                best = Some(da_sol);
+            }
+        }
+        return best;
+    }
+
+    // For large subproblems (m > da_cap), coarsen via heavy-edge matching down to <= 260
+    // supernodes, solve globally with Dual-A*, uncoarsen, and refine with Corridor Dual-A*.
+    if prob.m > da_cap && da_budget > 0 {
+        let mut levels: Vec<(SubProblem, Vec<usize>)> = Vec::new();
+        let mut cur_p = prob.clone();
+        while cur_p.m > 260 && levels.len() < 8 {
+            let Some((next_p, map)) = heavy_edge_coarsen_once(&cur_p) else {
+                break;
+            };
+            levels.push((cur_p, map));
+            cur_p = next_p;
+        }
+        if !levels.is_empty() && cur_p.m <= 360 {
+            let max_c_pop = cur_p.pop.iter().copied().max().unwrap_or(0);
+            let mut coarse_p = cur_p;
+            coarse_p.lo_a = (prob.lo_a - max_c_pop).max(1);
+            coarse_p.hi_a = (prob.hi_a + max_c_pop).min(prob.total_pop - 1);
+            let c_init = solve_primal_2way(&coarse_p, 8, 6_000, seed ^ 0x4c0a_5e11);
+            let c_sol = solve_dual_astar(&coarse_p, c_init.clone(), da_budget / 2).or(c_init);
+            if let Some(mut sol) = c_sol {
+                let mut cur_side = sol.side;
+                for (fine_p, map) in levels.into_iter().rev() {
+                    let mut proj = vec![0u8; fine_p.m];
+                    for u in 0..fine_p.m {
+                        proj[u] = cur_side[map[u]];
+                    }
+                    cur_side = proj;
+                }
+                if let Some(refined) = solve_primal_2way_with_init(
+                    prob,
+                    Some(&cur_side),
+                    4,
+                    iters.min(8_000),
+                    seed ^ 0x71f0_1234,
+                ) {
+                    sol = refined;
+                    if best.as_ref().is_none_or(|b| sol.cost + 1e-6 < b.cost) {
+                        best = Some(sol);
+                    }
+                }
+            }
+        }
+        if let Some(b) = best {
+            best = Some(polish_seam_corridor_dual_astar(prob, &b, da_budget));
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2073,5 +2592,41 @@ mod tests {
         assert!(table.check_and_insert(3, 500, 8.0));
         table.clear();
         assert!(!table.is_dominated(3, 500, 10.0));
+    }
+
+    #[test]
+    fn contract_subproblem_preserves_cut_cost_and_feasibility() {
+        // 4-node chain: 0(50) --8-- 1(50) --2-- 2(50) --9-- 3(50)
+        // Contract {0,1} -> 0 and {2,3} -> 1 => 2-node problem with cut cost 2.0.
+        let prob = SubProblem {
+            m: 4,
+            pop: vec![50, 50, 50, 50],
+            total_pop: 200,
+            lo_a: 95,
+            hi_a: 105,
+            adj: vec![
+                vec![(1, 8.0)],
+                vec![(0, 8.0), (2, 2.0)],
+                vec![(1, 2.0), (3, 9.0)],
+                vec![(2, 9.0)],
+            ],
+            ext_w_a: vec![0.0; 4],
+            ext_w_b: vec![0.0; 4],
+            touches_a: vec![false; 4],
+            touches_b: vec![false; 4],
+            require_touch_a: false,
+            require_touch_b: false,
+            pinned: vec![0, -1, -1, 1],
+            cx: vec![0.0, 1.0, 2.0, 3.0],
+            cy: vec![0.0; 4],
+            n_dv: 0,
+            dual_edges: Vec::new(),
+        };
+        let coarse = contract_subproblem(&prob, &[0, 0, 1, 1], 2);
+        assert_eq!(coarse.m, 2);
+        assert_eq!(coarse.pop, vec![100, 100]);
+        assert_eq!(coarse.pinned, vec![0, 1]);
+        assert_eq!(coarse.is_feasible(&[0, 1]), Some(100));
+        assert!((coarse.eval_cost(&[0, 1]) - 2.0).abs() < 1e-9);
     }
 }

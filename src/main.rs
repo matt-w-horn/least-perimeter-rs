@@ -2,7 +2,7 @@
 
 use least_perimeter::cli::{parse_args, usage_text, CliAction, CliOptions};
 use least_perimeter::error::Result;
-use least_perimeter::io::{extract_l1_cluster, load_geoids, write_dra_csv};
+use least_perimeter::io::{extract_l1_cluster, load_dra_csv, load_geoids, write_dra_csv};
 use least_perimeter::{Solver, StateGraph};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -14,7 +14,7 @@ fn comparison_csv_path(out_path: &Path) -> PathBuf {
     PathBuf::from(format!("{prefix}_1split_comparison.csv"))
 }
 
-fn run(opts: CliOptions) -> Result<()> {
+fn run(mut opts: CliOptions) -> Result<()> {
     let t0 = Instant::now();
     let full_graph = StateGraph::load_with_threshold(
         &opts.graph_path,
@@ -32,9 +32,14 @@ fn run(opts: CliOptions) -> Result<()> {
         (full_graph, full_geoids)
     };
 
+    if let (Some(ref init_path), Some(ref gids)) = (&opts.init_csv, &geoids) {
+        let init_assign = load_dra_csv(init_path, gids, graph.seats)?;
+        opts.config.init_assign = Some(init_assign);
+    }
+
     if opts.config.verbose {
         println!(
-            "=== least-perimeter {} | Target={} | K={} | N={} VTDs | L1={} | L2={} | Metric={} | Rule3={} | Deep={} | Prove={} | Threads={} | Load={:.3}s ===",
+            "=== least-perimeter {} | Target={} | K={} | N={} VTDs | L1={} | L2={} | Metric={} | Rule3={} | Deep={} | Ultra={} | Prove={} | Threads={} | Load={:.3}s ===",
             env!("CARGO_PKG_VERSION"),
             opts.label,
             graph.seats,
@@ -44,6 +49,7 @@ fn run(opts: CliOptions) -> Result<()> {
             opts.config.metric,
             opts.config.rule3_threshold,
             opts.config.deep,
+            opts.config.ultra,
             opts.config.prove,
             opts.config.threads,
             t0.elapsed().as_secs_f64(),

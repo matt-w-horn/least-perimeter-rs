@@ -138,6 +138,7 @@ struct SharedProveState<'a> {
     best_cut_bits: &'a AtomicU64,
     all_proven: &'a AtomicBool,
     best_plan: &'a Mutex<Option<FullPlan>>,
+    node_budget: usize,
 }
 
 impl SharedProveState<'_> {
@@ -151,7 +152,10 @@ impl SharedProveState<'_> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let prev_cut = guard.as_ref().map_or(f64::INFINITY, |p| p.cut_m);
-        if real_cut + 1e-6 < prev_cut {
+        let better = real_cut + 1e-6 < prev_cut
+            || ((real_cut - prev_cut).abs() <= 1e-6
+                && guard.as_ref().is_some_and(|p| assign < p.assign));
+        if better {
             let tot = self.g.total_perimeter(&assign);
             let sp = self.g.count_l1_splits(&assign);
             *guard = Some(FullPlan {
@@ -186,7 +190,7 @@ fn certify_single_component_grouping(
         solve_primal_2way(prob, 16, 2000, 0x2a ^ (c as u64 * 997))
     };
 
-    if let Some(sol) = solve_dual_astar(prob, dummy_init, 3_000_000) {
+    if let Some(sol) = solve_dual_astar(prob, dummy_init, shared.node_budget) {
         if !sol.proven_optimal {
             shared.all_proven.store(false, AtomOrd::Relaxed);
         }
@@ -277,7 +281,7 @@ fn certify_island_grouping(
             solve_primal_2way(&m_prob, 16, 2000, 0x2a ^ (c as u64 * 997) ^ (mask as u64))
         };
 
-        if let Some(sol) = solve_dual_astar(&m_prob, dummy_init, 3_000_000) {
+        if let Some(sol) = solve_dual_astar(&m_prob, dummy_init, shared.node_budget) {
             if !sol.proven_optimal {
                 shared.all_proven.store(false, AtomOrd::Relaxed);
             }
@@ -307,15 +311,13 @@ fn certify_island_grouping(
     }
 }
 
-/// Exact 1-split global optimality prover for 2-seat states (e.g., RI, HI, ID, ME, MT, NH, WV).
-///
-/// Evaluates every candidate split Level-1 unit in parallel using exact planar Dual-A* pruned
-/// by a shared atomic upper bound. Returns `(best_plan, proven_optimal)`.
+/// Exact 1-split global optimality prover for 2-seat states with explicit Dual-A* node budget.
 #[must_use]
-pub fn prove_2seat_1split_exact(
+pub fn prove_2seat_1split_exact_with_budget(
     g: &StateGraph,
     init_plan: Option<FullPlan>,
     strict_rule5: bool,
+    node_budget: usize,
     threads: usize,
     verbose: bool,
 ) -> (Option<FullPlan>, bool) {
@@ -340,6 +342,7 @@ pub fn prove_2seat_1split_exact(
         best_cut_bits: &best_cut_bits,
         all_proven: &all_proven,
         best_plan: &best_plan,
+        node_budget,
     };
 
     std::thread::scope(|s| {
@@ -405,12 +408,28 @@ pub fn prove_2seat_1split_exact(
     (final_plan, proven)
 }
 
+/// Exact 1-split global optimality prover for 2-seat states (e.g., RI, HI, ID, ME, MT, NH, WV).
+///
+/// Evaluates every candidate split Level-1 unit in parallel using exact planar Dual-A* pruned
+/// by a shared atomic upper bound. Returns `(best_plan, proven_optimal)`.
+#[must_use]
+pub fn prove_2seat_1split_exact(
+    g: &StateGraph,
+    init_plan: Option<FullPlan>,
+    strict_rule5: bool,
+    threads: usize,
+    verbose: bool,
+) -> (Option<FullPlan>, bool) {
+    prove_2seat_1split_exact_with_budget(g, init_plan, strict_rule5, 3_000_000, threads, verbose)
+}
+
 fn solve_2seat_component(
     g: &StateGraph,
     nodes: &[usize],
     vg: &[i32],
     pop_tot: i64,
     budget_internal_cut: f64,
+    node_budget: usize,
     proven: &mut bool,
 ) -> Option<(f64, Vec<BitSet512>)> {
     let lo_a = g.lo_pop.max(pop_tot - g.hi_pop);
@@ -441,7 +460,7 @@ fn solve_2seat_component(
             proven_optimal: false,
         }),
     };
-    let sol = solve_dual_astar(&prob, init_s, 3_000_000)?;
+    let sol = solve_dual_astar(&prob, init_s, node_budget)?;
     if !sol.proven_optimal {
         *proven = false;
     }
@@ -490,6 +509,7 @@ fn solve_comp_exact(
     mask: BitSet512,
     seats_rem: usize,
     budget_internal_cut: f64,
+    node_budget: usize,
     proven: &mut bool,
 ) -> Option<(f64, Vec<BitSet512>)> {
     if budget_internal_cut < -1e-6 {
@@ -520,7 +540,15 @@ fn solve_comp_exact(
     }
 
     if seats_rem == 2 {
-        return solve_2seat_component(g, &nodes, &vg, pop_tot, budget_internal_cut, proven);
+        return solve_2seat_component(
+            g,
+            &nodes,
+            &vg,
+            pop_tot,
+            budget_internal_cut,
+            node_budget,
+            proven,
+        );
     }
 
     // Pigeonhole bound for connected K-district graphs (r >= 3):
@@ -539,7 +567,7 @@ fn solve_comp_exact(
             require_touch_b: false,
         },
     );
-    let (cands, exhausted) = enumerate_dual_cuts(&prob1, max_d1_cut, true, 4_000_000);
+    let (cands, exhausted) = enumerate_dual_cuts(&prob1, max_d1_cut, true, node_budget);
     if !exhausted {
         *proven = false;
     }
@@ -567,7 +595,8 @@ fn solve_comp_exact(
         let mut sub_cut_sum = cand.cost;
         let mut all_ok = true;
         for (comp_m, kc) in comps {
-            if let Some((cc, cdists)) = solve_comp_exact(g, comp_m, kc, rem_b, proven) {
+            if let Some((cc, cdists)) = solve_comp_exact(g, comp_m, kc, rem_b, node_budget, proven)
+            {
                 sub_cut_sum += cc;
                 rem_b -= cc;
                 sub_dists.extend(cdists);
@@ -585,15 +614,15 @@ fn solve_comp_exact(
     best_local
 }
 
-/// Exact pigeonhole Dual-A* branch-and-bound prover for 0-split `K`-seat states (e.g., KS, IA, NE).
-///
-/// Certifies **0.00% proven global optimality** whenever all recursive branches exhaust within
-/// the search budget.
+/// Exact pigeonhole Dual-A* branch-and-bound prover for 0-split `K`-seat states with explicit
+/// Dual-A* node budget and parallel top-level branching across `threads`.
+#[allow(clippy::too_many_lines)]
 #[must_use]
-pub fn prove_0split_kseat_exact(
+pub fn prove_0split_kseat_exact_with_budget(
     g: &StateGraph,
     init_plan: FullPlan,
-    _threads: usize,
+    node_budget: usize,
+    threads: usize,
     verbose: bool,
 ) -> (FullPlan, bool) {
     let t0 = Instant::now();
@@ -604,16 +633,96 @@ pub fn prove_0split_kseat_exact(
 
     let mut best_cut = init_plan.cut_m;
     let mut best_plan = init_plan;
-    let mut proven_all = true;
-
     let mut all_mask = BitSet512::empty();
     for c in 0..g.n_macro {
         all_mask.set(c);
     }
 
     let search_budget = best_cut - 1e-4;
-    if let Some((better_cut, dist_masks)) =
-        solve_comp_exact(g, all_mask, k, search_budget, &mut proven_all)
+    let pigeonhole_cap = |budget: f64| ((2.0 * budget) / (k as f64)).max(0.5 * budget);
+    let vg: Vec<i32> = (0..g.n).map(|v| g.macro_of_vtd[v] as i32).collect();
+    let prob1 = build_subproblem_from_vtd_groups(
+        g,
+        SubProblemSpec {
+            vtd_group: &vg,
+            m: g.n_macro,
+            lo_a: g.lo_pop,
+            hi_a: g.hi_pop,
+            pinned: vec![-1i8; g.n_macro],
+            require_touch_a: false,
+            require_touch_b: false,
+        },
+    );
+    let (cands, exhausted) =
+        enumerate_dual_cuts(&prob1, pigeonhole_cap(search_budget), true, node_budget);
+
+    let proven_atomic = AtomicBool::new(exhausted);
+    let best_bits = AtomicU64::new(search_budget.to_bits());
+    let best_masks: Mutex<Option<(f64, Vec<BitSet512>)>> = Mutex::new(None);
+    let n_threads = threads.max(1);
+
+    std::thread::scope(|s| {
+        let cands_ref = &cands;
+        let proven_ref = &proven_atomic;
+        let best_bits_ref = &best_bits;
+        let best_masks_ref = &best_masks;
+        for tid in 0..n_threads {
+            s.spawn(move || {
+                let mut local_proven = true;
+                for idx in (tid..cands_ref.len()).step_by(n_threads) {
+                    let cand = &cands_ref[idx];
+                    let cur_b = f64::from_bits(best_bits_ref.load(AtomOrd::Relaxed));
+                    if cand.cost > pigeonhole_cap(cur_b) + 1e-6 {
+                        break;
+                    }
+                    let mut d1_mask = BitSet512::empty();
+                    for (c, &side_c) in cand.side.iter().enumerate().take(g.n_macro) {
+                        if side_c == 0 {
+                            d1_mask.set(c);
+                        }
+                    }
+                    let rem_mask = all_mask.and_not(&d1_mask);
+                    let Some(comps) = decompose_remaining_components(g, rem_mask, k - 1) else {
+                        continue;
+                    };
+                    let mut rem_b = cur_b - cand.cost;
+                    let mut sub_dists = vec![d1_mask];
+                    let mut sub_cut_sum = cand.cost;
+                    let mut all_ok = true;
+                    for (comp_m, kc) in comps {
+                        if let Some((cc, cdists)) =
+                            solve_comp_exact(g, comp_m, kc, rem_b, node_budget, &mut local_proven)
+                        {
+                            sub_cut_sum += cc;
+                            rem_b -= cc;
+                            sub_dists.extend(cdists);
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if all_ok && sub_cut_sum + 1e-6 < cur_b {
+                        let mut guard = best_masks_ref
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        let prev = guard.as_ref().map_or(search_budget, |x| x.0);
+                        if sub_cut_sum + 1e-6 < prev {
+                            *guard = Some((sub_cut_sum, sub_dists));
+                            best_bits_ref.store(sub_cut_sum.to_bits(), AtomOrd::Relaxed);
+                        }
+                    }
+                }
+                if !local_proven {
+                    proven_ref.store(false, AtomOrd::Relaxed);
+                }
+            });
+        }
+    });
+
+    let proven_all = proven_atomic.load(AtomOrd::Relaxed);
+    if let Some((better_cut, dist_masks)) = best_masks
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
     {
         if better_cut + 1e-6 < best_cut && dist_masks.len() == k {
             let mut assign = vec![0usize; g.n];
@@ -649,11 +758,25 @@ pub fn prove_0split_kseat_exact(
     }
     if verbose {
         println!(
-            "[Prover 0-Split K={k}] Finished in {:.2}s | total={:.4} mi | cut={:.4} mi | PROVEN_OPTIMAL={proven_all}",
+            "[Prover 0-Split K={k}] Done in {:.2}s | total={:.4} mi | cut={:.4} mi | proven_optimal={proven_all}",
             t0.elapsed().as_secs_f64(),
-            best_plan.total_perim_m / METERS_PER_MILE,
+            best_plan.total_perim_miles(),
             best_cut / METERS_PER_MILE,
         );
     }
     (best_plan, proven_all)
+}
+
+/// Exact pigeonhole Dual-A* branch-and-bound prover for 0-split `K`-seat states (e.g., KS, IA, NE).
+///
+/// Certifies **0.00% proven global optimality** whenever all recursive branches exhaust within
+/// the search budget.
+#[must_use]
+pub fn prove_0split_kseat_exact(
+    g: &StateGraph,
+    init_plan: FullPlan,
+    threads: usize,
+    verbose: bool,
+) -> (FullPlan, bool) {
+    prove_0split_kseat_exact_with_budget(g, init_plan, 4_000_000, threads, verbose)
 }

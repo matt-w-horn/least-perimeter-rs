@@ -15,8 +15,10 @@ use crate::error::{Result, SolverError};
 use crate::graph::StateGraph;
 use crate::macro_solver::FullPlan;
 use crate::micro_solver::{
-    build_county_rule5_units, carve_county_2way, lns_polish_full_plan, Carve2WayRequest, CarveCache,
+    build_county_rule5_units, carve_county_2way, lns_polish_full_plan_with_opts, Carve2WayRequest,
+    CarveCache, LnsOptions,
 };
+use crate::power_diagram::solve_geodesic_power_diagram;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fs::{self, File};
@@ -27,6 +29,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 /// Options controlling Rule 3 mega-county decomposition.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy, Debug)]
 pub struct Rule3SolveOptions {
     /// Optional explicit upper bound on Level-1 splits (`None` defaults to `K - 1`).
@@ -35,6 +38,13 @@ pub struct Rule3SolveOptions {
     pub strict_rule5: bool,
     /// Enable deeper trial counts and LNS polishing rounds.
     pub deep: bool,
+    /// Enable ultra high-compute multi-core search (uncapped trials, best-of-all core carvings,
+    /// intra-mega-county `ReCom`, and 3-district ruin-and-recreate).
+    pub ultra: bool,
+    /// Optional explicit override for multi-start trial counts.
+    pub trials_override: Option<usize>,
+    /// Optional explicit per-plan LNS time limit in seconds.
+    pub lns_seconds: Option<f64>,
     /// Worker thread count (`>= 1`).
     pub threads: usize,
     /// Deterministic PRNG seed.
@@ -79,7 +89,7 @@ impl DistrictPool {
         }
     }
 
-    /// Records every population-balanced district from `assign` into the pool (up to 25,000).
+    /// Records every population-balanced district from `assign` into the pool (up to 250,000).
     pub fn record_plan(&self, g: &StateGraph, assign: &[usize]) {
         if assign.len() != g.n {
             return;
@@ -105,7 +115,7 @@ impl DistrictPool {
         }
 
         let mut guard = self.map.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.len() > 25_000 {
+        if guard.len() > 250_000 {
             return;
         }
         for d in 0..g.seats {
@@ -562,6 +572,7 @@ fn try_fallback_macro_expansion(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bisect_once_min_perim(
     sub_g: &StateGraph,
     k_a: usize,
@@ -570,6 +581,7 @@ fn bisect_once_min_perim(
     dual_budget: usize,
     seed: u64,
     cache: Option<&CarveCache>,
+    ultra: bool,
 ) -> Option<(Vec<usize>, Vec<usize>)> {
     let lo_a = ((k_a as i64) * sub_g.lo_pop).max(sub_g.total_pop - (k_b as i64) * sub_g.hi_pop);
     let hi_a = ((k_a as i64) * sub_g.hi_pop).min(sub_g.total_pop - (k_b as i64) * sub_g.lo_pop);
@@ -578,13 +590,15 @@ fn bisect_once_min_perim(
     }
 
     let mut best = try_zero_split_bisection(sub_g, lo_a, hi_a, dual_budget, seed);
-    if best.is_some() && sub_g.n_macro > 150 {
+    if best.is_some() && sub_g.n_macro > 150 && !ultra {
         return best.map(|(_, a, b)| (a, b));
     }
 
     let mut rng = Rng::new(seed ^ 0x9e37_79b9);
     let n_sweeps = if sub_g.n_macro <= 1 {
         1
+    } else if ultra {
+        12
     } else if sub_g.n > 800 || sub_g.n_macro > 150 {
         6
     } else if sub_g.n_macro <= 60 {
@@ -610,7 +624,7 @@ fn bisect_once_min_perim(
             if best.as_ref().is_none_or(|b| cut + 1e-6 < b.0) {
                 best = Some((cut, va, vb));
             }
-            if sub_g.n > 1200 {
+            if !ultra && sub_g.n > 1200 {
                 break;
             }
         }
@@ -623,6 +637,7 @@ fn bisect_once_min_perim(
     best.map(|(_, va, vb)| (va, vb))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn recurse_bisect_once(
     cur_g: &StateGraph,
     strict_r5: bool,
@@ -630,6 +645,8 @@ fn recurse_bisect_once(
     seed: u64,
     depth: usize,
     budget: &mut usize,
+    ultra: bool,
+    enforce_l1_cap: bool,
 ) -> Option<Vec<usize>> {
     if cur_g.seats == 1 {
         return Some(vec![0usize; cur_g.n]);
@@ -664,7 +681,7 @@ fn recurse_bisect_once(
         }
         let step_seed = seed ^ ((depth as u64 + 1) * 0x517c_c1b7 + (ci as u64) * 31_337);
         if let Some((va, vb)) =
-            bisect_once_min_perim(cur_g, ka, kb, strict_r5, dual_b, step_seed, None)
+            bisect_once_min_perim(cur_g, ka, kb, strict_r5, dual_b, step_seed, None, ultra)
         {
             let Ok((ga, map_a)) = cur_g.extract_subgraph(&va, ka, false) else {
                 continue;
@@ -676,6 +693,8 @@ fn recurse_bisect_once(
                 seed ^ 0xaaaa_1111 ^ (depth as u64 * 17),
                 depth + 1,
                 budget,
+                ultra,
+                enforce_l1_cap,
             ) else {
                 continue;
             };
@@ -689,6 +708,8 @@ fn recurse_bisect_once(
                 seed ^ 0xbbbb_2222 ^ (depth as u64 * 31),
                 depth + 1,
                 budget,
+                ultra,
+                enforce_l1_cap,
             ) else {
                 continue;
             };
@@ -704,7 +725,102 @@ fn recurse_bisect_once(
             }
         }
     }
+    if cur_g.seats <= 6 {
+        let pseed = seed ^ (depth as u64 + 1).wrapping_mul(0x517c_c1b7_2722_0a95);
+        if let Some(assign) = solve_geodesic_power_diagram(cur_g, strict_r5, pseed) {
+            if !enforce_l1_cap || cur_g.count_l1_splits(&assign) <= cur_g.seats {
+                return Some(assign);
+            }
+        }
+    }
     None
+}
+
+/// Re-partitions a 3-seat subgraph via multi-angle `(1+2)` bisection and fast local 2-opt polish.
+///
+/// Called by Pass F (`lns_pass_3opt_ruin_recreate`) to break triple-point / Y-junction local optima.
+#[must_use]
+pub(crate) fn repartition_3seat_subgraph(
+    sub_g: &StateGraph,
+    strict_rule5: bool,
+    ultra: bool,
+    seed: u64,
+) -> Option<Vec<usize>> {
+    if sub_g.seats != 3 || sub_g.n < 6 {
+        return None;
+    }
+    let n_att = if ultra { 8usize } else { 4usize };
+    let dual_b = if ultra { 60_000 } else { 20_000 };
+    let mut best: Option<(f64, Vec<usize>)> = None;
+
+    for att in 0..n_att {
+        let s1 = seed ^ (att as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let Some((v1, v23)) =
+            bisect_once_min_perim(sub_g, 1, 2, strict_rule5, dual_b, s1, None, false)
+        else {
+            continue;
+        };
+        let Ok((g23, map23)) = sub_g.extract_subgraph(&v23, 2, false) else {
+            continue;
+        };
+        let Some((v2, v3)) = bisect_once_min_perim(
+            &g23,
+            1,
+            1,
+            strict_rule5,
+            dual_b,
+            s1 ^ 0xabcd_1234,
+            None,
+            false,
+        ) else {
+            continue;
+        };
+        let mut assign = vec![0usize; sub_g.n];
+        for &v in &v1 {
+            assign[v] = 0;
+        }
+        for &v in &v2 {
+            assign[map23[v]] = 1;
+        }
+        for &v in &v3 {
+            assign[map23[v]] = 2;
+        }
+        if !sub_g.all_districts_contiguous(&assign) {
+            continue;
+        }
+        let c = sub_g.cut_length(&assign);
+        if best.as_ref().is_none_or(|b| c + 1e-6 < b.0) {
+            best = Some((c, assign));
+        }
+    }
+
+    let n_pd = if ultra { 4usize } else { 2usize };
+    for p_att in 0..n_pd {
+        let pseed = seed ^ (p_att as u64 + 1).wrapping_mul(0x517c_c1b7_2722_0a95);
+        if let Some(assign) = solve_geodesic_power_diagram(sub_g, strict_rule5, pseed) {
+            let c = sub_g.cut_length(&assign);
+            if best.as_ref().is_none_or(|b| c + 1e-6 < b.0) {
+                best = Some((c, assign));
+            }
+        }
+    }
+
+    let (_, mut winner) = best?;
+    let _ = lns_polish_full_plan_with_opts(
+        sub_g,
+        &mut winner,
+        LnsOptions {
+            strict_rule5,
+            max_splits: None,
+            max_rounds: 6,
+            limit_s: 3.0,
+            ultra: false,
+            seed: seed ^ 0x5555,
+        },
+        None,
+        None,
+    );
+    Some(winner)
 }
 
 fn solve_bisection_fast_once(
@@ -712,17 +828,18 @@ fn solve_bisection_fast_once(
     strict_rule5: bool,
     dual_b: usize,
     seed: u64,
+    ultra: bool,
+    enforce_l1_cap: bool,
 ) -> Option<Vec<usize>> {
     if g.seats == 1 {
         return Some(vec![0usize; g.n]);
     }
-    let retries = if g.seats >= 8 { 2 } else { 3 };
+    let retries = 3usize;
+    let mut best: Option<(f64, Vec<usize>)> = None;
+    let max_keep = if ultra && g.seats <= 16 { 3 } else { 1 };
+    let mut kept = 0usize;
     for t in 0..retries {
-        let mut budget = if g.seats >= 8 {
-            g.seats * 2 + 6
-        } else {
-            g.seats * 4 + 8
-        };
+        let mut budget = g.seats * 4 + 12;
         if let Some(assign) = recurse_bisect_once(
             g,
             strict_rule5,
@@ -730,20 +847,32 @@ fn solve_bisection_fast_once(
             seed ^ ((t as u64 + 1) * 1_000_003),
             0,
             &mut budget,
+            ultra,
+            enforce_l1_cap,
         ) {
-            return Some(assign);
+            let cut = g.cut_length(&assign);
+            if best.as_ref().is_none_or(|b| cut + 1e-6 < b.0) {
+                best = Some((cut, assign));
+            }
+            kept += 1;
+            if kept >= max_keep {
+                break;
+            }
         }
     }
-    None
+    best.map(|(_, a)| a)
 }
 
-/// Multi-threaded recursive balanced bisection solver for arbitrary `K >= 2`, keeping
-/// `<= K - 1` Level-1 splits and polishing the top candidates with 2-opt Dual-A* `ReCom` LNS.
+/// Multi-threaded recursive balanced bisection solver with full ultra/LNS options.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 #[must_use]
-pub fn solve_recursive_bisection_kway(
+pub fn solve_recursive_bisection_kway_ex(
     g: &StateGraph,
     strict_rule5: bool,
     deep: bool,
+    ultra: bool,
+    trials_override: Option<usize>,
+    lns_seconds: Option<f64>,
     threads: usize,
     seed: u64,
     pool: Option<&DistrictPool>,
@@ -759,84 +888,165 @@ pub fn solve_recursive_bisection_kway(
         });
     }
 
-    let n_trials = if deep { 14 } else { 8 };
-    let dual_b = if deep { 100_000 } else { 40_000 };
+    let n_trials = trials_override.unwrap_or(if ultra {
+        48
+    } else if deep {
+        14
+    } else {
+        8
+    });
+    let dual_b = if ultra {
+        140_000
+    } else if deep {
+        100_000
+    } else {
+        40_000
+    };
     let cache = CarveCache::new();
     let n_threads = threads.max(1);
 
-    let mut cand_slots: Vec<Vec<FullPlan>> = vec![Vec::new(); n_threads];
+    let next_tr = AtomicUsize::new(0);
+    let mut cand_slots: Vec<Vec<(usize, FullPlan)>> = vec![Vec::new(); n_threads];
     std::thread::scope(|s| {
-        for (tid, slot) in cand_slots.iter_mut().enumerate() {
-            s.spawn(move || {
-                for tr in (tid..n_trials).step_by(n_threads) {
-                    let mut budget = g.seats * 3 + 8;
-                    if let Some(assign) = recurse_bisect_once(
-                        g,
-                        strict_rule5,
-                        dual_b,
-                        seed ^ ((tr as u64 + 1) * 1_000_003),
-                        0,
-                        &mut budget,
-                    ) {
-                        let cut_m = g.cut_length(&assign);
-                        let tot = g.total_perimeter(&assign);
-                        let sp = g.count_l1_splits(&assign);
-                        if let Some(p) = pool {
-                            p.record_plan(g, &assign);
-                        }
-                        slot.push(FullPlan {
+        for slot in &mut cand_slots {
+            let next_ref = &next_tr;
+            s.spawn(move || loop {
+                let tr = next_ref.fetch_add(1, AtomOrd::Relaxed);
+                if tr >= n_trials {
+                    break;
+                }
+                let mut budget = g.seats * 3 + 8;
+                if let Some(assign) = recurse_bisect_once(
+                    g,
+                    strict_rule5,
+                    dual_b,
+                    seed ^ ((tr as u64 + 1) * 1_000_003),
+                    0,
+                    &mut budget,
+                    ultra && g.seats <= 20,
+                    true,
+                ) {
+                    let cut_m = g.cut_length(&assign);
+                    let tot = g.total_perimeter(&assign);
+                    let sp = g.count_l1_splits(&assign);
+                    if let Some(p) = pool {
+                        p.record_plan(g, &assign);
+                    }
+                    slot.push((
+                        tr,
+                        FullPlan {
                             assign,
                             cut_m,
                             total_perim_m: tot,
                             l1_splits: sp,
                             proven_optimal: false,
                             note: "Recursive bisection + 2-Opt ReCom".to_string(),
-                        });
-                    }
+                        },
+                    ));
                 }
             });
         }
     });
 
-    let mut cands: Vec<FullPlan> = cand_slots.into_iter().flatten().collect();
-    if cands.is_empty() {
+    let mut indexed_cands: Vec<(usize, FullPlan)> = cand_slots.into_iter().flatten().collect();
+    if indexed_cands.is_empty() {
         return None;
     }
-    cands.sort_by(|a, b| a.cut_m.total_cmp(&b.cut_m));
+    indexed_cands.sort_by(|a, b| a.1.cut_m.total_cmp(&b.1.cut_m).then_with(|| a.0.cmp(&b.0)));
+    let cands: Vec<FullPlan> = indexed_cands.into_iter().map(|(_, p)| p).collect();
 
-    let n_polish = cands.len().min(if deep { 8 } else { 4 });
-    let lns_rounds = if deep { 16 } else { 10 };
-    let mut pol_slots: Vec<Vec<FullPlan>> = vec![Vec::new(); n_threads];
+    let limit_s = lns_seconds.unwrap_or(if ultra {
+        120.0
+    } else if g.seats >= 25 {
+        30.0
+    } else if g.seats >= 13 {
+        22.0
+    } else {
+        60.0
+    });
+    if limit_s == 0.0 {
+        return cands.into_iter().next();
+    }
+
+    let n_polish = cands.len().min(if ultra {
+        n_threads.clamp(8, 24)
+    } else if deep {
+        8
+    } else {
+        4
+    });
+    let lns_rounds = if ultra {
+        45
+    } else if deep {
+        16
+    } else {
+        10
+    };
+    let next_pol = AtomicUsize::new(0);
+    let mut pol_slots: Vec<Vec<(usize, FullPlan)>> = vec![Vec::new(); n_threads];
     std::thread::scope(|s| {
-        for (tid, slot) in pol_slots.iter_mut().enumerate() {
+        for slot in &mut pol_slots {
             let cands_ref = &cands;
             let cache_ref = &cache;
-            s.spawn(move || {
-                for j in (tid..n_polish).step_by(n_threads) {
-                    let mut p = cands_ref[j].clone();
-                    let nc = lns_polish_full_plan(
-                        g,
-                        &mut p.assign,
-                        strict_rule5,
-                        lns_rounds,
-                        seed ^ (j as u64 * 999_983),
-                        Some(cache_ref),
-                    );
-                    p.cut_m = nc;
-                    p.total_perim_m = g.total_perimeter(&p.assign);
-                    p.l1_splits = g.count_l1_splits(&p.assign);
-                    if let Some(pl) = pool {
-                        pl.record_plan(g, &p.assign);
-                    }
-                    slot.push(p);
+            let next_ref = &next_pol;
+            s.spawn(move || loop {
+                let j = next_ref.fetch_add(1, AtomOrd::Relaxed);
+                if j >= n_polish {
+                    break;
                 }
+                let mut p = cands_ref[j].clone();
+                let nc = lns_polish_full_plan_with_opts(
+                    g,
+                    &mut p.assign,
+                    LnsOptions {
+                        strict_rule5,
+                        max_splits: None,
+                        max_rounds: if ultra { 500 } else { lns_rounds },
+                        limit_s,
+                        ultra,
+                        seed: seed ^ (j as u64 * 999_983),
+                    },
+                    Some(cache_ref),
+                    pool,
+                );
+                p.cut_m = nc;
+                p.total_perim_m = g.total_perimeter(&p.assign);
+                p.l1_splits = g.count_l1_splits(&p.assign);
+                if let Some(pl) = pool {
+                    pl.record_plan(g, &p.assign);
+                }
+                slot.push((j, p));
             });
         }
     });
 
-    let mut pol: Vec<FullPlan> = pol_slots.into_iter().flatten().collect();
-    pol.sort_by(|a, b| a.cut_m.total_cmp(&b.cut_m));
-    pol.into_iter().next()
+    let mut pol: Vec<(usize, FullPlan)> = pol_slots.into_iter().flatten().collect();
+    pol.sort_by(|a, b| a.1.cut_m.total_cmp(&b.1.cut_m).then_with(|| a.0.cmp(&b.0)));
+    pol.into_iter().next().map(|(_, p)| p)
+}
+
+/// Multi-threaded recursive balanced bisection solver for arbitrary `K >= 2`, keeping
+/// `<= K - 1` Level-1 splits and polishing the top candidates with 2-opt Dual-A* `ReCom` LNS.
+#[must_use]
+pub fn solve_recursive_bisection_kway(
+    g: &StateGraph,
+    strict_rule5: bool,
+    deep: bool,
+    threads: usize,
+    seed: u64,
+    pool: Option<&DistrictPool>,
+) -> Option<FullPlan> {
+    solve_recursive_bisection_kway_ex(
+        g,
+        strict_rule5,
+        deep,
+        false,
+        None,
+        None,
+        threads,
+        seed,
+        pool,
+    )
 }
 
 fn solve_rule3_exact_fit(
@@ -849,10 +1059,13 @@ fn solve_rule3_exact_fit(
     let mut next_d = 0usize;
     for &(c, m) in mega_m {
         let (sub_g, map_v) = g.extract_subgraph(&g.macro_vtds[c], m, true).ok()?;
-        let sub_p = solve_recursive_bisection_kway(
+        let sub_p = solve_recursive_bisection_kway_ex(
             &sub_g,
             opts.strict_rule5,
             opts.deep,
+            opts.ultra,
+            opts.trials_override,
+            opts.lns_seconds,
             opts.threads,
             opts.seed ^ (c as u64 * 997),
             None,
@@ -918,7 +1131,13 @@ fn solve_rule3_single_external_seat(
         lo_a: lo_spill,
         hi_a: hi_spill,
         strict_rule5_min_splits: opts.strict_rule5,
-        dual_budget: if opts.deep { 600_000 } else { 200_000 },
+        dual_budget: if opts.ultra {
+            1_000_000
+        } else if opts.deep {
+            600_000
+        } else {
+            200_000
+        },
         seed: opts.seed ^ 0x4141,
     };
     let res = carve_county_2way(g, &req, Some(cache))?;
@@ -932,10 +1151,13 @@ fn solve_rule3_single_external_seat(
         }
     }
     let (sub_g, map_v) = g.extract_subgraph(&int_vtds, m_seats, true).ok()?;
-    let sub_p = solve_recursive_bisection_kway(
+    let sub_p = solve_recursive_bisection_kway_ex(
         &sub_g,
         opts.strict_rule5,
         opts.deep,
+        opts.ultra,
+        opts.trials_override,
+        opts.lns_seconds,
         opts.threads,
         opts.seed ^ 0x5252,
         None,
@@ -947,13 +1169,28 @@ fn solve_rule3_single_external_seat(
     {
         return None;
     }
-    let nc = lns_polish_full_plan(
+    let limit_s = opts
+        .lns_seconds
+        .unwrap_or(if opts.ultra { 120.0 } else { 60.0 });
+    let nc = lns_polish_full_plan_with_opts(
         g,
         &mut full_assign,
-        opts.strict_rule5,
-        if opts.deep { 18 } else { 10 },
-        opts.seed ^ 0x6363,
+        LnsOptions {
+            strict_rule5: opts.strict_rule5,
+            max_splits: opts.max_splits_override,
+            max_rounds: if opts.ultra {
+                1000
+            } else if opts.deep {
+                18
+            } else {
+                10
+            },
+            limit_s,
+            ultra: opts.ultra,
+            seed: opts.seed ^ 0x6363,
+        },
         Some(cache),
+        pool,
     );
     let tot = g.total_perimeter(&full_assign);
     let sp = g.count_l1_splits(&full_assign);
@@ -1050,50 +1287,73 @@ fn polish_rule3_candidates(
     t0: Instant,
 ) -> Option<FullPlan> {
     let n_threads = opts.threads.max(1);
-    let n_pol = realized.len().min(if opts.deep {
+    let n_pol = realized.len().min(if opts.ultra {
+        n_threads.clamp(8, 24)
+    } else if opts.deep {
         6
     } else if g.seats >= 20 {
         2
     } else {
         3
     });
-    let rounds = if opts.deep {
+    let rounds = if opts.ultra {
+        1000
+    } else if opts.deep {
         14
     } else if g.seats >= 20 {
         5
     } else {
         8
     };
+    let limit_s = opts.lns_seconds.unwrap_or(if opts.ultra {
+        150.0
+    } else if g.seats >= 25 {
+        30.0
+    } else if g.seats >= 13 {
+        22.0
+    } else {
+        60.0
+    });
 
-    let mut pol_slots: Vec<Vec<FullPlan>> = vec![Vec::new(); n_threads];
+    let next_pol = AtomicUsize::new(0);
+    let mut pol_slots: Vec<Vec<(usize, FullPlan)>> = vec![Vec::new(); n_threads];
     std::thread::scope(|s| {
-        for (tid, slot) in pol_slots.iter_mut().enumerate() {
-            s.spawn(move || {
-                for j in (tid..n_pol).step_by(n_threads) {
-                    let mut p = realized[j].clone();
-                    let nc = lns_polish_full_plan(
-                        g,
-                        &mut p.assign,
-                        opts.strict_rule5,
-                        rounds,
-                        opts.seed ^ (j as u64 * 123_457),
-                        Some(cache),
-                    );
-                    p.cut_m = nc;
-                    p.total_perim_m = g.total_perimeter(&p.assign);
-                    p.l1_splits = g.count_l1_splits(&p.assign);
-                    if let Some(pl) = pool {
-                        pl.record_plan(g, &p.assign);
-                    }
-                    slot.push(p);
+        for slot in &mut pol_slots {
+            let next_ref = &next_pol;
+            s.spawn(move || loop {
+                let j = next_ref.fetch_add(1, AtomOrd::Relaxed);
+                if j >= n_pol {
+                    break;
                 }
+                let mut p = realized[j].clone();
+                let nc = lns_polish_full_plan_with_opts(
+                    g,
+                    &mut p.assign,
+                    LnsOptions {
+                        strict_rule5: opts.strict_rule5,
+                        max_splits: opts.max_splits_override,
+                        max_rounds: rounds,
+                        limit_s,
+                        ultra: opts.ultra,
+                        seed: opts.seed ^ (j as u64 * 123_457),
+                    },
+                    Some(cache),
+                    pool,
+                );
+                p.cut_m = nc;
+                p.total_perim_m = g.total_perimeter(&p.assign);
+                p.l1_splits = g.count_l1_splits(&p.assign);
+                if let Some(pl) = pool {
+                    pl.record_plan(g, &p.assign);
+                }
+                slot.push((j, p));
             });
         }
     });
 
-    let mut pol: Vec<FullPlan> = pol_slots.into_iter().flatten().collect();
-    pol.sort_by(|a, b| a.cut_m.total_cmp(&b.cut_m));
-    let winner = pol.into_iter().next()?;
+    let mut pol: Vec<(usize, FullPlan)> = pol_slots.into_iter().flatten().collect();
+    pol.sort_by(|a, b| a.1.cut_m.total_cmp(&b.1.cut_m).then_with(|| a.0.cmp(&b.0)));
+    let winner = pol.into_iter().next().map(|(_, p)| p)?;
     if opts.verbose {
         println!(
             "[Rule 3] WINNER in {:.2}s | total={:.4} mi | cut={:.4} mi | splits={}",
@@ -1118,79 +1378,100 @@ fn solve_rule3_general(
     t0: Instant,
 ) -> Option<FullPlan> {
     let target_i = g.total_pop / (g.seats as i64);
-    let n_starts = if opts.deep { 14 } else { 8 };
+    let n_starts = opts.trials_override.unwrap_or(if opts.ultra {
+        96
+    } else if opts.deep {
+        14
+    } else {
+        8
+    });
     let max_splits_cap = opts.max_splits_override.unwrap_or(g.seats - 1);
     let n_threads = opts.threads.max(1);
+    let allow_early_exit = !opts.ultra && opts.trials_override.is_none();
 
-    let mut trial_slots: Vec<Vec<FullPlan>> = vec![Vec::new(); n_threads];
+    let next_tr = AtomicUsize::new(0);
+    let mut trial_slots: Vec<Vec<(usize, FullPlan)>> = vec![Vec::new(); n_threads];
     let cnt_route_ok = AtomicUsize::new(0);
+    let cnt_core_ok = AtomicUsize::new(0);
     let cnt_step2_ok = AtomicUsize::new(0);
     let cnt_split_ok = AtomicUsize::new(0);
     let cnt_contig_ok = AtomicUsize::new(0);
     let cnt_r5_ok = AtomicUsize::new(0);
 
     std::thread::scope(|s| {
-        for (tid, slot) in trial_slots.iter_mut().enumerate() {
+        for slot in &mut trial_slots {
+            let next_ref = &next_tr;
             let r_ok = &cnt_route_ok;
+            let c_ok = &cnt_core_ok;
             let s2_ok = &cnt_step2_ok;
             let sp_ok = &cnt_split_ok;
             let cg_ok = &cnt_contig_ok;
             let r5_ok = &cnt_r5_ok;
-            s.spawn(move || {
-                for tr in (tid..n_starts).step_by(n_threads) {
-                    let done_r5 = r5_ok.load(AtomOrd::Relaxed);
-                    if g.seats >= 20
-                        && ((done_r5 >= 2 && t0.elapsed().as_secs_f64() > 60.0)
-                            || (done_r5 >= 1 && t0.elapsed().as_secs_f64() > 140.0))
-                    {
-                        break;
+            s.spawn(move || loop {
+                let tr = next_ref.fetch_add(1, AtomOrd::Relaxed);
+                if tr >= n_starts {
+                    break;
+                }
+                let done_r5 = r5_ok.load(AtomOrd::Relaxed);
+                if allow_early_exit
+                    && g.seats >= 20
+                    && ((done_r5 >= 2 && t0.elapsed().as_secs_f64() > 60.0)
+                        || (done_r5 >= 1 && t0.elapsed().as_secs_f64() > 140.0))
+                {
+                    break;
+                }
+                let tseed = opts.seed ^ (tr as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let trial_ctx = Rule3TrialCtx {
+                    g,
+                    mega_m,
+                    k_rem,
+                    target_i,
+                    strict_rule5: opts.strict_rule5,
+                    ultra: opts.ultra,
+                    cnt_route_ok: r_ok,
+                    cnt_core_ok: c_ok,
+                    cnt_step2_ok: s2_ok,
+                };
+                let Some(assign) = run_one_rule3_trial(&trial_ctx, tseed) else {
+                    continue;
+                };
+                let sp = g.count_l1_splits(&assign);
+                if sp > max_splits_cap {
+                    continue;
+                }
+                sp_ok.fetch_add(1, AtomOrd::Relaxed);
+                if !g.all_districts_contiguous(&assign) {
+                    continue;
+                }
+                cg_ok.fetch_add(1, AtomOrd::Relaxed);
+                if g.satisfies_rule3(&assign, !allow_waiver)
+                    && (!opts.strict_rule5 || g.satisfies_rule5(&assign))
+                {
+                    r5_ok.fetch_add(1, AtomOrd::Relaxed);
+                    let cut_m = g.cut_length(&assign);
+                    let tot = g.total_perimeter(&assign);
+                    if let Some(pl) = pool {
+                        pl.record_plan(g, &assign);
                     }
-                    let tseed = opts.seed ^ ((tr as u64 + 1) * 0x9e37_79b9_7f4a_7c15);
-                    let trial_ctx = Rule3TrialCtx {
-                        g,
-                        mega_m,
-                        k_rem,
-                        target_i,
-                        strict_rule5: opts.strict_rule5,
-                        cnt_route_ok: r_ok,
-                        cnt_step2_ok: s2_ok,
-                    };
-                    let Some(assign) = run_one_rule3_trial(&trial_ctx, tseed) else {
-                        continue;
-                    };
-                    let sp = g.count_l1_splits(&assign);
-                    if sp > max_splits_cap {
-                        continue;
-                    }
-                    sp_ok.fetch_add(1, AtomOrd::Relaxed);
-                    if !g.all_districts_contiguous(&assign) {
-                        continue;
-                    }
-                    cg_ok.fetch_add(1, AtomOrd::Relaxed);
-                    if g.satisfies_rule3(&assign, !allow_waiver)
-                        && (!opts.strict_rule5 || g.satisfies_rule5(&assign))
-                    {
-                        r5_ok.fetch_add(1, AtomOrd::Relaxed);
-                        let cut_m = g.cut_length(&assign);
-                        let tot = g.total_perimeter(&assign);
-                        if let Some(pl) = pool {
-                            pl.record_plan(g, &assign);
-                        }
-                        slot.push(FullPlan {
+                    slot.push((
+                        tr,
+                        FullPlan {
                             assign,
                             cut_m,
                             total_perim_m: tot,
                             l1_splits: sp,
                             proven_optimal: false,
                             note: "Rule 3 mega-county decomposition + 2-Opt ReCom".to_string(),
-                        });
-                    }
+                        },
+                    ));
                 }
             });
         }
     });
 
-    let mut realized: Vec<FullPlan> = trial_slots.into_iter().flatten().collect();
+    let mut indexed_realized: Vec<(usize, FullPlan)> = trial_slots.into_iter().flatten().collect();
+    indexed_realized.sort_by(|a, b| a.1.cut_m.total_cmp(&b.1.cut_m).then_with(|| a.0.cmp(&b.0)));
+    let realized: Vec<FullPlan> = indexed_realized.into_iter().map(|(_, p)| p).collect();
     if opts.verbose {
         let best_pre = realized
             .iter()
@@ -1198,10 +1479,11 @@ fn solve_rule3_general(
             .fold(f64::INFINITY, f64::min)
             / METERS_PER_MILE;
         println!(
-            "[Rule 3] Realized {}/{n_starts} full Rule-3+5 valid plans in {:.2}s (route={}, step2={}, sp={}, contig={}, r5={}, best pre-LNS={best_pre:.2} mi)",
+            "[Rule 3] Realized {}/{n_starts} full Rule-3+5 valid plans in {:.2}s (route={}, cores={}, step2={}, sp={}, contig={}, r5={}, best pre-LNS={best_pre:.2} mi)",
             realized.len(),
             t0.elapsed().as_secs_f64(),
             cnt_route_ok.load(AtomOrd::Relaxed),
+            cnt_core_ok.load(AtomOrd::Relaxed),
             cnt_step2_ok.load(AtomOrd::Relaxed),
             cnt_split_ok.load(AtomOrd::Relaxed),
             cnt_contig_ok.load(AtomOrd::Relaxed),
@@ -1212,7 +1494,6 @@ fn solve_rule3_general(
     if realized.is_empty() {
         return None;
     }
-    realized.sort_by(|a, b| a.cut_m.total_cmp(&b.cut_m));
     polish_rule3_candidates(g, &realized, opts, cache, pool, t0)
 }
 
@@ -1278,9 +1559,11 @@ fn collect_external_components(
     rem_set: &HashSet<usize>,
     main_set: &HashSet<usize>,
 ) -> Vec<HashSet<usize>> {
+    let mut rem_sorted: Vec<usize> = rem_set.iter().copied().collect();
+    rem_sorted.sort_unstable();
     let mut ext_vis: HashSet<usize> = HashSet::with_capacity(rem_set.len());
     let mut ext_comps: Vec<HashSet<usize>> = Vec::new();
-    for &s in rem_set {
+    for s in rem_sorted {
         if main_set.contains(&s) || !ext_vis.insert(s) {
             continue;
         }
@@ -1667,6 +1950,7 @@ fn carve_mega_county_core(
     spill_lo: i64,
     spill_hi: i64,
     strict_rule5: bool,
+    ultra: bool,
     rng: &mut Rng,
 ) -> Option<(Vec<usize>, Vec<usize>)> {
     let main = decompose_main_and_exclaves(g, &g.macro_vtds[mc])?;
@@ -1691,6 +1975,8 @@ fn carve_mega_county_core(
     let (groupings, fallback_idx) = build_mega_rule5_groupings(g, mc, &main, strict_rule5, rng);
     let ang = rng.next_f64() * std::f64::consts::TAU;
     let min_core_needed = (m_seats as i64) * g.lo_pop;
+    let mut best_core: Option<(f64, Vec<usize>, Vec<usize>)> = None;
+    let mut eval_groupings = 0usize;
 
     for (gi, (vg, m)) in groupings.into_iter().enumerate() {
         let Some(topo) = build_group_topology(g, &main.main_vtds, &vg, m, &ext_comps) else {
@@ -1703,9 +1989,17 @@ fn carve_mega_county_core(
         }
 
         let restarts = if m > 800 {
-            4
+            if ultra {
+                6
+            } else {
+                4
+            }
         } else if m > 350 {
-            8
+            if ultra {
+                10
+            } else {
+                8
+            }
         } else if m > 180 {
             14
         } else {
@@ -1761,12 +2055,23 @@ fn carve_mega_county_core(
                         continue;
                     }
                 }
-                return Some((core_vtds, spill_vtds));
+                if !ultra {
+                    return Some((core_vtds, spill_vtds));
+                }
+                if best_core.as_ref().is_none_or(|b| sol.cost + 1e-6 < b.0) {
+                    best_core = Some((sol.cost, core_vtds, spill_vtds));
+                }
+            }
+        }
+        if best_core.is_some() {
+            eval_groupings += 1;
+            if eval_groupings >= 3 {
+                break;
             }
         }
     }
 
-    None
+    best_core.map(|(_, c, s)| (c, s))
 }
 
 struct Rule3TrialCtx<'a> {
@@ -1775,7 +2080,9 @@ struct Rule3TrialCtx<'a> {
     k_rem: usize,
     target_i: i64,
     strict_rule5: bool,
+    ultra: bool,
     cnt_route_ok: &'a AtomicUsize,
+    cnt_core_ok: &'a AtomicUsize,
     cnt_step2_ok: &'a AtomicUsize,
 }
 
@@ -1796,6 +2103,48 @@ fn is_vtd_subset_connected(g: &StateGraph, subset: &HashSet<usize>) -> bool {
     vis.len() == subset.len()
 }
 
+fn solve_subgraph_kway(
+    sub_g: &StateGraph,
+    strict_rule5: bool,
+    dual_b: usize,
+    seed: u64,
+    ultra: bool,
+    intra_county: bool,
+) -> Option<Vec<usize>> {
+    let mut best =
+        solve_bisection_fast_once(sub_g, strict_rule5, dual_b, seed, ultra, !intra_county)
+            .map(|assign| (sub_g.cut_length(&assign), assign));
+
+    // Geodesic power diagrams naturally form non-guillotine honeycomb packings and reliably
+    // partition large mega-county interiors (e.g. 13-seat Los Angeles) where bisection fails.
+    let n_pd = if intra_county {
+        if ultra {
+            3usize
+        } else {
+            2usize
+        }
+    } else if best.is_none() || ultra {
+        2usize
+    } else {
+        0usize
+    };
+    let max_sp = sub_g.seats;
+    for att in 0..n_pd {
+        let pseed = seed ^ (att as u64 + 1).wrapping_mul(0x517c_c1b7_2722_0a95);
+        if let Some(assign) = solve_geodesic_power_diagram(sub_g, strict_rule5, pseed) {
+            if !intra_county && sub_g.count_l1_splits(&assign) > max_sp {
+                continue;
+            }
+            let c = sub_g.cut_length(&assign);
+            if best.as_ref().is_none_or(|b| c + 1e-6 < b.0) {
+                best = Some((c, assign));
+            }
+        }
+    }
+    best.map(|(_, a)| a)
+}
+
+#[allow(clippy::too_many_lines)]
 fn run_one_rule3_trial(ctx: &Rule3TrialCtx<'_>, seed: u64) -> Option<Vec<usize>> {
     let g = ctx.g;
     let mut rng = Rng::new(seed);
@@ -1804,9 +2153,27 @@ fn run_one_rule3_trial(ctx: &Rule3TrialCtx<'_>, seed: u64) -> Option<Vec<usize>>
     let mut locked_cores: Vec<(usize, usize, Vec<usize>)> = Vec::with_capacity(ctx.mega_m.len());
 
     let mut order: Vec<(usize, usize)> = ctx.mega_m.to_vec();
-    match seed % 3 {
-        0 | 1 => order.sort_by_key(|&(c, ms)| (g.macro_pop[c] - (ms as i64) * ctx.target_i).max(0)),
-        _ => order.sort_by_key(|&(c, _)| Reverse(g.macro_pop[c])),
+    if ctx.ultra {
+        match seed % 4 {
+            0 => order.sort_by_key(|&(c, ms)| (g.macro_pop[c] - (ms as i64) * ctx.target_i).max(0)),
+            1 => order.sort_by_key(|&(c, _)| Reverse(g.macro_pop[c])),
+            2 => order.sort_by_key(|&(c, ms)| {
+                Reverse((g.macro_pop[c] - (ms as i64) * ctx.target_i).max(0))
+            }),
+            _ => {
+                for i in (1..order.len()).rev() {
+                    let j = rng.next_usize(i + 1);
+                    order.swap(i, j);
+                }
+            }
+        }
+    } else {
+        match seed % 3 {
+            0 | 1 => {
+                order.sort_by_key(|&(c, ms)| (g.macro_pop[c] - (ms as i64) * ctx.target_i).max(0));
+            }
+            _ => order.sort_by_key(|&(c, _)| Reverse(g.macro_pop[c])),
+        }
     }
 
     let mut rem_seats_total = g.seats;
@@ -1818,7 +2185,7 @@ fn run_one_rule3_trial(ctx: &Rule3TrialCtx<'_>, seed: u64) -> Option<Vec<usize>>
         if raw_lo > raw_hi {
             return None;
         }
-        let (core_lo, core_hi) = if m_seats >= 2 {
+        let (core_lo, core_hi) = if m_seats >= 2 && (!ctx.ultra || (seed & 1) == 0) {
             let ideal_c = (m_seats as i64) * ctx.target_i;
             let half_w = ((g.hi_pop - g.lo_pop) / 3).max(350);
             let c_lo = raw_lo.max(ideal_c - half_w);
@@ -1841,6 +2208,7 @@ fn run_one_rule3_trial(ctx: &Rule3TrialCtx<'_>, seed: u64) -> Option<Vec<usize>>
             spill_lo,
             spill_hi,
             ctx.strict_rule5,
+            ctx.ultra,
             &mut rng,
         )?;
         let cp: i64 = core_vtds.iter().map(|&v| g.pop[v]).sum();
@@ -1860,6 +2228,7 @@ fn run_one_rule3_trial(ctx: &Rule3TrialCtx<'_>, seed: u64) -> Option<Vec<usize>>
 
     let mut assign = vec![usize::MAX; g.n];
     let mut next_d = 0usize;
+    let sub_dual_b = if ctx.ultra { 60_000 } else { 25_000 };
     for (mc, m_seats, core_vtds) in locked_cores {
         if m_seats == 1 {
             for v in core_vtds {
@@ -1868,11 +2237,13 @@ fn run_one_rule3_trial(ctx: &Rule3TrialCtx<'_>, seed: u64) -> Option<Vec<usize>>
             next_d += 1;
         } else {
             let (sub_g, map_v) = g.extract_subgraph(&core_vtds, m_seats, true).ok()?;
-            let sub_assign = solve_bisection_fast_once(
+            let sub_assign = solve_subgraph_kway(
                 &sub_g,
                 ctx.strict_rule5,
-                25_000,
+                sub_dual_b,
                 rng.next_u64() ^ (mc as u64 * 777),
+                ctx.ultra,
+                true,
             )?;
             for (i, &ov) in map_v.iter().enumerate() {
                 assign[ov] = next_d + sub_assign[i];
@@ -1880,6 +2251,7 @@ fn run_one_rule3_trial(ctx: &Rule3TrialCtx<'_>, seed: u64) -> Option<Vec<usize>>
             next_d += m_seats;
         }
     }
+    ctx.cnt_core_ok.fetch_add(1, AtomOrd::Relaxed);
 
     let mut rem_vtds: Vec<usize> = rem_set.into_iter().collect();
     rem_vtds.sort_unstable();
@@ -1890,11 +2262,13 @@ fn run_one_rule3_trial(ctx: &Rule3TrialCtx<'_>, seed: u64) -> Option<Vec<usize>>
         next_d += 1;
     } else {
         let (rem_g, map_v) = g.extract_subgraph(&rem_vtds, ctx.k_rem, false).ok()?;
-        let rem_assign = solve_bisection_fast_once(
+        let rem_assign = solve_subgraph_kway(
             &rem_g,
             ctx.strict_rule5,
-            25_000,
+            sub_dual_b,
             rng.next_u64() ^ 0x517c_c1b7,
+            ctx.ultra,
+            false,
         )?;
         for (i, &ov) in map_v.iter().enumerate() {
             assign[ov] = next_d + rem_assign[i];

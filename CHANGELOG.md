@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-15
+
+### Added
+- **Graph-Geodesic Power Diagrams (`src/power_diagram.rs`):** Multi-source Dijkstra additively
+  weighted Voronoi partitioning coupled with damped Kantorovich dual ascent, Lloyd centroid
+  recentering, `want_pop` population fine-tuning, anti-oscillation cooldown, and municipal-unit
+  preservation for high-seat (`K >= 4`) seeding and Rule 3 core decomposition.
+- **Warm-Start & Multi-Trajectory Iterated Local Search (`--init-csv`, `--polish-only`, `--ultra`,
+  `--trials`, `--lns-seconds`):** Up to 16 parallel ILS trajectories with basin-escaping
+  `lns_kick_plan`, 3-opt ReCom moves, and FNV-1a district pool harvesting for external exact
+  set-partitioning.
+- **Exact `--locked` CI Enforcement:** Updated `.github/workflows/ci.yml` to run Clippy, tests,
+  release builds, and rustdoc with `--locked`.
+
+### Fixed
+- **Rule 3 Mega-County Decomposition (`src/rule3.rs`, `src/graph.rs`):** Preserved real
+  `promoted_contig` and `promoted_indiv` flags across L2-promoted subgraphs, scaled Kantorovich
+  dual steps by `diam / sqrt(k)` with clamped relative error, kept small contiguous municipalities
+  (`<= lo_pop / 3`) intact in power-diagram seeding, and added a `k <= 6` geodesic power-diagram
+  fallback in `recurse_bisect_once` (resolving California's Rule 3 feasibility collapse and
+  cutting CA perimeter by nearly 4,000 miles).
+- **Debug-Mode Seed Mixing Overflow:** Switched 64-bit seed multipliers in `lib.rs`,
+  `macro_solver.rs`, and `rule3.rs` to `wrapping_mul`.
+- **Dual-Cut, Prover & LNS Hardening:** Tightened bounds, deterministic tie-breaking, and
+  error-propagation paths across `dual_cut.rs`, `macro_solver.rs`, `micro_solver.rs`, `io.rs`,
+  and `prover.rs`.
+
 ## [1.0.0] - 2026-12-12
 
 ### Added

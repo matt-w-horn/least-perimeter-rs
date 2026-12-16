@@ -121,6 +121,17 @@ pub struct SolveConfig {
     pub pure_perimeter: bool,
     /// Enable deeper multi-restart simulated annealing and wider candidate budgets.
     pub deep: bool,
+    /// Enable high-compute multi-core search (uncapped Rule 3 trials, intra-mega-county `ReCom`,
+    /// 3-district ruin-and-recreate, VTD border polish, and deeper prover budgets).
+    pub ultra: bool,
+    /// Optional explicit override for multi-start trial counts.
+    pub trials_override: Option<usize>,
+    /// Optional explicit per-plan LNS time limit in seconds.
+    pub lns_seconds: Option<f64>,
+    /// Optional warm-start VTD district assignment (`0..seats`) to polish and seed the pool.
+    pub init_assign: Option<Vec<usize>>,
+    /// If `true` and `init_assign` is provided, run multi-trajectory LNS polish only.
+    pub polish_only: bool,
     /// Run exact optimality certification (Dual-A* / Pigeonhole B&B) after heuristic search.
     pub prove: bool,
     /// Optional path to export the deduplicated JSONL pool of discovered legal districts.
@@ -142,6 +153,11 @@ impl Default for SolveConfig {
             strict_rule5: true,
             pure_perimeter: false,
             deep: false,
+            ultra: false,
+            trials_override: None,
+            lns_seconds: None,
+            init_assign: None,
+            polish_only: false,
             prove: false,
             dump_pool_path: None,
             verbose: true,
@@ -162,12 +178,25 @@ impl SolveConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`SolverError::InvalidConfig`] if `threads == 0`.
+    /// Returns [`SolverError::InvalidConfig`] if `threads == 0`, `trials_override == Some(0)`,
+    /// or `lns_seconds` is negative or non-finite.
     pub fn validate(&self) -> Result<()> {
         if self.threads == 0 {
             return Err(SolverError::InvalidConfig(
                 "threads must be at least 1".to_string(),
             ));
+        }
+        if self.trials_override == Some(0) {
+            return Err(SolverError::InvalidConfig(
+                "trials_override must be at least 1".to_string(),
+            ));
+        }
+        if let Some(secs) = self.lns_seconds {
+            if !secs.is_finite() || secs < 0.0 {
+                return Err(SolverError::InvalidConfig(
+                    "lns_seconds must be a finite non-negative number".to_string(),
+                ));
+            }
         }
         Ok(())
     }
@@ -240,6 +269,44 @@ impl SolveConfigBuilder {
     #[must_use]
     pub const fn deep(mut self, deep: bool) -> Self {
         self.inner.deep = deep;
+        self
+    }
+
+    /// Enables or disables ultra high-compute search mode (also enables `deep`).
+    #[must_use]
+    pub const fn ultra(mut self, ultra: bool) -> Self {
+        self.inner.ultra = ultra;
+        if ultra {
+            self.inner.deep = true;
+        }
+        self
+    }
+
+    /// Overrides multi-start trial counts.
+    #[must_use]
+    pub const fn trials_override(mut self, trials: Option<usize>) -> Self {
+        self.inner.trials_override = trials;
+        self
+    }
+
+    /// Overrides the per-plan LNS time limit in seconds.
+    #[must_use]
+    pub const fn lns_seconds(mut self, secs: Option<f64>) -> Self {
+        self.inner.lns_seconds = secs;
+        self
+    }
+
+    /// Supplies a warm-start VTD district assignment (`0..seats`).
+    #[must_use]
+    pub fn init_assign(mut self, assign: Option<Vec<usize>>) -> Self {
+        self.inner.init_assign = assign;
+        self
+    }
+
+    /// When `true` with an `init_assign`, skips fresh construction and runs LNS polishing only.
+    #[must_use]
+    pub const fn polish_only(mut self, polish_only: bool) -> Self {
+        self.inner.polish_only = polish_only;
         self
     }
 

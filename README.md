@@ -18,7 +18,7 @@
 ## Highlights
 
 - **Pure Standard-Library Rust (`0` external crates):** Compiles offline in seconds with `#![forbid(unsafe_code)]`, panic-free error propagation (`SolverError`), and zero C/FFI toolchain requirements.
-- **Exact & Hierarchical Solvers:** Combines planar dual-graph constrained shortest-path A* (Discrete Green's Theorem spanning-tree flux), 512-bit SIMD-friendly bitset branch-and-bound, zero-allocation county-tree simulated annealing with $O(K)$ leaf-peeling feasibility checks, Rule 3 mega-county decomposition, FNV-1a memoized Rule 5 micro-carving, 2-opt ReCom Large Neighborhood Search (LNS), and exact Dinic `s`-`t` min-cut zero-population polishing.
+- **Exact & Hierarchical Solvers:** Combines graph-geodesic Kantorovich power diagrams (`src/power_diagram.rs`), planar dual-graph constrained shortest-path A* (Discrete Green's Theorem spanning-tree flux), 512-bit SIMD-friendly bitset branch-and-bound, zero-allocation county-tree simulated annealing with $O(K)$ leaf-peeling feasibility checks, Rule 3 mega-county decomposition, FNV-1a memoized Rule 5 micro-carving, multi-trajectory 2-opt/3-opt `ReCom` Iterated Local Search (ILS), and exact Dinic `s`-`t` min-cut zero-population polishing.
 - **Mathematical Optimality Certification:** Includes a dedicated certification module ([`src/prover.rs`](src/prover.rs)) that proves exact global optimality for 0-split plans (`K >= 2`) via zero-false-pruning dual enumeration and pigeonhole-bounded branch-and-bound, as well as 2-seat 1-split certification.
 - **Deterministic Parallel Execution:** Uses `std::thread::scope` with per-thread output slots and `BTreeMap` canonical ordering so identical seeds yield bit-reproducible plans regardless of thread scheduling.
 - **Live DRA-Compatible Exports:** Writes Precinct Assignment CSV files with the exact `GEOID20,District` header and 1-based district labels expected by [Dave's Redistricting App (DRA 2020)](https://davesredistricting.org).
@@ -43,7 +43,7 @@ Built for the **Least-Perimeter Redistricting Competition** (David Wasserman, 20
 
 ### Rule 4 County-Split Trade-Offs & Population Compliance
 
-Across all **44 multi-district states (429 congressional districts)**, optimizing under the Rule 4 `K - 1` split ceiling reduces aggregate WGS84 geodesic perimeter from `171,720.25 mi` (strict minimum splits) to **`160,164.55 mi`** (`-11,555.70 mi` total savings), with **43 / 44 states achieving zero Rule 3 waivers** and **429 / 429 districts (100%)** strictly inside `±0.100%` population deviation.
+Across all **44 multi-district states (429 congressional districts)**, optimizing under the Rule 4 `K - 1` split ceiling reduces aggregate WGS84 geodesic perimeter from `171,720.25 mi` (strict minimum splits) to **`145,797.33 mi`** (`-25,922.92 mi` vs. strict minimum splits; `-14,367.22 mi` below v1.0.0), with **44 / 44 states achieving zero Rule 3 waivers**, **429 / 429 districts (100%)** strictly inside `±0.100%` population deviation, **all 7 / 7 two-seat states (`HI`, `ID`, `ME`, `MT`, `NH`, `RI`, `WV`) mathematically proven 0.0000% globally optimal**, and a nationwide median seam tortuosity of **`τ = 1.117`** (within ~12% of straight Euclidean chords across real VTD polygons, with `TX = 1.08`, `FL/PA/NC = 1.12`, and `CA = 1.15`).
 
 ![Rule 4 County-Split Trade-offs and Population Deviation Distribution](docs/images/rule4_and_deviations.png)
 
@@ -56,13 +56,13 @@ flowchart TD
     IN["graph.txt + geoids (.txt / metadata.json)"] --> IO["StateGraph::load_with_threshold (src/graph.rs)"]
     IO --> FACADE["Solver::solve Facade (src/lib.rs)"]
     FACADE -->|"K = 2"| S2["2-Seat Exact Solver: Dual-A* + BitSet512 B&B (src/macro_solver.rs)"]
-    FACADE -->|"Rule 3 Mega-Counties"| R3["Rule 3 Core Decomposition (src/rule3.rs)"]
+    FACADE -->|"Rule 3 Mega-Counties"| R3["Rule 3 Core Decomposition + Power Diagrams (src/rule3.rs, src/power_diagram.rs)"]
     FACADE -->|"K >= 3 General"| SK["County-Tree BitSet512 SA + O(K) Leaf-Peeling (src/macro_solver.rs)"]
     S2 --> MICRO["Rule 5 County Carving + FNV-1a Cache (src/micro_solver.rs)"]
     R3 --> MICRO
     SK --> MICRO
     MICRO --> DUAL["Planar Dual-Graph A* + Green's Theorem Flux (src/dual_cut.rs)"]
-    DUAL --> LNS["4-Pass ReCom LNS + Dinic Min-Cut Polish (src/micro_solver.rs, src/maxflow.rs)"]
+    DUAL --> LNS["Multi-Trajectory 2-Opt/3-Opt ReCom ILS + Dinic Polish (src/micro_solver.rs, src/maxflow.rs)"]
     LNS --> PROVE["Optional Exact Optimality Certifier (src/prover.rs)"]
     PROVE --> VAL["StateGraph::validate_plan + DRA GEOID20,District CSV (src/io.rs)"]
 ```
@@ -71,20 +71,21 @@ flowchart TD
 
 | Module | Responsibility & Key Patterns |
 | :--- | :--- |
-| [`src/lib.rs`](src/lib.rs) | Public crate facade (`Solver`, `SolveOutcome`), re-exports, and crate-level documentation. |
+| [`src/lib.rs`](src/lib.rs) | Public crate facade (`Solver`, `SolveOutcome`), warm-start multi-trajectory ILS orchestration, re-exports, and crate-level docs. |
 | [`src/config.rs`](src/config.rs) | Typestate-validated `SolveConfig` / `SolveConfigBuilder`, `Metric` (`dra_geod`, `dra_hav`, `tiger_geod`), and `Rule3Threshold`. |
 | [`src/error.rs`](src/error.rs) | Typed `SolverError` enum implementing `std::error::Error` and `Display` (zero panicking `.unwrap()`/`.expect()` in library code). |
 | [`src/cli.rs`](src/cli.rs) & [`src/main.rs`](src/main.rs) | Zero-dependency argument parser returning `CliAction` (`Help`, `Version`, `Run`) and thin `ExitCode`-returning binary. |
-| [`src/graph.rs`](src/graph.rs) | `StateGraph` loader, deterministic `BTreeMap` macro-adjacency aggregation, `u128` bitmasks, and `PlanValidation` auditor. |
+| [`src/graph.rs`](src/graph.rs) | `StateGraph` loader, deterministic `BTreeMap` macro-adjacency aggregation, `u128` bitmasks, L2-promoted subgraphs, and `PlanValidation` auditor. |
 | [`src/bitset.rs`](src/bitset.rs) | Fixed-size 512-bit `[u64; 8]` set (`BitSet512`) with `IntoIterator`, bitwise traits, and stack-allocated BFS contiguity checks. |
 | [`src/heap.rs`](src/heap.rs) | Total-ordered `OrderedF64` (`f64::total_cmp`) and deterministic `MinHeapEntry<T>` priority-queue wrapper. |
 | [`src/maxflow.rs`](src/maxflow.rs) | Exact blocking-flow Dinic max-flow / `s`-`t` min-cut solver (guarded against `s == t` and self-loops) for zero-population VTD polishing. |
 | [`src/dual_cut.rs`](src/dual_cut.rs) | Planar dual-graph constrained shortest-path A* using spanning-tree flux (Discrete Green's Theorem), `FastFluxTable` (SplitMix64 hashing), deterministic `xorshift64` PRNG, and multi-start primal SA. |
+| [`src/power_diagram.rs`](src/power_diagram.rs) | Multi-source Dijkstra graph-geodesic power diagrams (additively weighted Voronoi partitions) with damped Kantorovich dual ascent, Lloyd centroid recentering, `want_pop` fine-tuning, and municipal-unit preservation. |
 | [`src/macro_solver.rs`](src/macro_solver.rs) | Exact 2-seat B&B, zero-allocation bitmask county-tree SA with $O(K)$ tree-flow leaf-peeling, deep `(2+2)`/`(1+3)` 0-split search, and hierarchical `K`-seat realization. |
-| [`src/micro_solver.rs`](src/micro_solver.rs) | Rule 5 sub-unit contraction, thread-safe FNV-1a `CarveCache`, 2-way & `k`-way county carving, and 4-pass `ReCom` LNS full-plan polisher. |
-| [`src/rule3.rs`](src/rule3.rs) | Mega-county Rule 3 core/spillover decomposition, recursive `K`-way bisection fallback, and deterministic `BTreeMap`-backed `DistrictPool` JSONL exporter. |
+| [`src/micro_solver.rs`](src/micro_solver.rs) | Rule 5 sub-unit contraction, thread-safe FNV-1a `CarveCache`, 2-way & `k`-way county carving, `lns_kick_plan`, and 2-opt/3-opt `ReCom` ILS full-plan polisher. |
+| [`src/rule3.rs`](src/rule3.rs) | Mega-county Rule 3 core/spillover decomposition, recursive `K`-way bisection with geodesic power-diagram fallback, and deterministic `BTreeMap`-backed `DistrictPool` JSONL exporter. |
 | [`src/prover.rs`](src/prover.rs) | Exact mathematical certifier: `prove_2seat_1split_exact` and `prove_0split_kseat_exact` (with exact pigeonhole cut bound $\max(2C/r, C/2)$ for $r$ remaining seats). |
-| [`src/io.rs`](src/io.rs) | `GEOID20` loaders (`.txt` and `metadata.json`), DRA CSV serializer (`GEOID20,District`), and whole-county cluster subgraph extractor. |
+| [`src/io.rs`](src/io.rs) | `GEOID20` loaders (`.txt` and `metadata.json`), warm-start DRA CSV reader, DRA CSV serializer (`GEOID20,District`), and whole-county cluster subgraph extractor. |
 
 ---
 
@@ -103,10 +104,10 @@ git clone https://github.com/matt-w-horn/least-perimeter-rs.git
 cd least-perimeter-rs
 
 # Build optimized release binary (opt-level = 3, fat LTO, single codegen unit)
-cargo build --release
+cargo build --locked --release
 
 # Run the self-contained Rhode Island library example
-cargo run --release --example solve_ri
+cargo run --locked --release --example solve_ri
 ```
 
 Example output:
@@ -145,6 +146,18 @@ DRA CSV preview (first 4 lines):
   --prove \
   --out ks_0split.csv
 
+# Warm-start multi-trajectory ultra ILS polish with district-pool export
+./target/release/least-perimeter \
+  --graph path/to/CA/graph.txt \
+  --geoids path/to/CA/metadata.json \
+  --init-csv path/to/CA_baseline.csv \
+  --polish-only \
+  --ultra \
+  --threads 16 \
+  --lns-seconds 180 \
+  --dump-pool ca_pool.jsonl \
+  --out ca_polished.csv
+
 # View all CLI flags
 ./target/release/least-perimeter --help
 ```
@@ -167,7 +180,7 @@ fn main() -> least_perimeter::Result<()> {
         .build()?;
 
     let outcome = Solver::new(&graph, config).solve()?;
-    let report = graph.validate_plan(&outcome.primary.assign);
+    let report = graph.validate_plan(&outcome.primary.assign)?;
     assert!(report.is_fully_valid());
 
     let csv = format_dra_csv(&geoids, &outcome.primary.assign)?;
@@ -218,7 +231,7 @@ Measured on Linux x86_64 (`rustc 1.100.0`, `--release` with `opt-level = 3`, `lt
 | Instance | Seats (`K`) | VTDs (`N`) | Counties / Towns (`L1`) | Mode | Total WGS84 Perimeter | Internal Cut | Wall Time | Status |
 | :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: | :--- |
 | **Rhode Island** (bundled) | 2 | 423 | 39 towns | 0-split exact (`Dual-A*` + `BitSet512` B&B) | **314.7159 mi** | 46.8051 mi | **0.12 s** | **Proven optimal** |
-| **Rhode Island** (bundled) | 2 | 423 | 39 towns | 1-split (`Dual-A*` + Rule 5 carve + LNS) | **290.2536 mi** | 34.5739 mi | **1.48 s** | `-24.46 mi` vs 0-split |
+| **Rhode Island** (bundled) | 2 | 423 | 39 towns | 1-split (`Dual-A*` + Rule 5 carve + LNS) | **290.2536 mi** | 34.5739 mi | **1.48 s** | **Proven optimal** (`-24.46 mi`) |
 | **Kansas** | 4 | 4,240 | 105 counties | 0-split `(2+2)` Dual-A* discovery | **2,670.1255 mi** | 710.7159 mi | **5.10 s** | Global optimum found |
 | **Kansas** | 4 | 4,240 | 105 counties | Exact 0-split optimality certificate (`--prove`) | **2,670.1255 mi** | 710.7159 mi | **1.71 s** | **Proven optimal** |
 
@@ -237,10 +250,10 @@ Run the complete local verification suite:
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-targets --all-features
-cargo test --doc
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-targets --all-features
+cargo test --locked --doc
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items
 ```
 
 ---
@@ -255,7 +268,7 @@ Machine-readable citation metadata is provided in [`CITATION.cff`](CITATION.cff)
 @software{horn_least_perimeter_rs_2026,
   title   = {least-perimeter: Zero-Dependency Rust Solver and Exact Optimality Certifier for Least-Perimeter Congressional Redistricting},
   author  = {Horn, Matt},
-  version = {1.0.0},
+  version = {1.1.0},
   year    = {2026},
   url     = {https://github.com/matt-w-horn/least-perimeter-rs},
   license = {MIT OR Apache-2.0}
@@ -286,6 +299,10 @@ Machine-readable citation metadata is provided in [`CITATION.cff`](CITATION.cff)
     G. L. Steele Jr., D. Lea, and C. H. Flood (2014). *Fast Splittable Pseudorandom Number Generators.* In **Proceedings of OOPSLA '14**, pp. 453–472, ACM. DOI: [10.1145/2660193.2660195](https://doi.org/10.1145/2660193.2660195).
 11. **FNV-1a 64-Bit Non-Cryptographic Hash (County-Carve & District-Pool Signatures):**
     G. Fowler, L. C. Noll, and K.-P. Vo (1991/2012). *The FNV Non-Cryptographic Hash Algorithm.* [http://www.isthe.com/chongo/tech/comp/fnv/](http://www.isthe.com/chongo/tech/comp/fnv/).
+12. **Power Diagrams & Weighted Voronoi Partitioning:**
+    F. Aurenhammer (1987). *Power Diagrams: Properties, Algorithms and Applications.* **SIAM Journal on Computing**, 16(1): 78–96. DOI: [10.1137/0216006](https://doi.org/10.1137/0216006).
+13. **Capacity-Constrained Power Diagrams (Semi-Discrete Optimal Transport):**
+    F. Aurenhammer, F. Hoffmann, and B. Aronov (1998). *Minkowski-Type Theorems and Least-Squares Clustering.* **Algorithmica**, 20(1): 61–76.
 
 ### Competition, Platform & Data Sources
 

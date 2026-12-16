@@ -6,10 +6,11 @@
 //! passes backed by planar Dual-A*.
 
 use crate::dual_cut::{
-    build_subproblem_from_vtd_groups, solve_dual_astar, solve_primal_2way, CutSolution,
-    SubProblemSpec,
+    build_subproblem_from_vtd_groups, polish_seam_corridor_dual_astar, solve_dual_astar,
+    solve_multilevel_2way, solve_primal_2way, CutSolution, Rng, SubProblem, SubProblemSpec,
 };
 use crate::graph::StateGraph;
+use crate::rule3::{repartition_3seat_subgraph, DistrictPool};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
@@ -125,10 +126,10 @@ impl CarveCache {
         guard.get(&key).cloned()
     }
 
-    /// Inserts a carve result up to the cache cap (`8,192` entries).
+    /// Inserts a carve result up to the cache cap (`65,536` entries).
     pub fn insert(&self, key: u64, val: Option<CountyCarveResult>) {
         let mut guard = self.map.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.len() < 8_192 {
+        if guard.len() < 65_536 {
             guard.insert(key, val);
         }
     }
@@ -276,9 +277,11 @@ pub fn precompute_county_split_costs(g: &StateGraph, threads: usize, seed: u64) 
 }
 
 fn find_external_components(g: &StateGraph, ext_set: &HashSet<usize>) -> Vec<HashSet<usize>> {
+    let mut ext_sorted: Vec<usize> = ext_set.iter().copied().collect();
+    ext_sorted.sort_unstable();
     let mut comps = Vec::new();
     let mut seen: HashSet<usize> = HashSet::new();
-    for &s in ext_set {
+    for s in ext_sorted {
         if !seen.insert(s) {
             continue;
         }
@@ -328,7 +331,7 @@ fn pin_unique_bridge_groups(
     }
 }
 
-fn auto_pin_detached_exclaves(prob: &mut crate::dual_cut::SubProblem) {
+fn auto_pin_detached_exclaves(prob: &mut SubProblem) {
     let m = prob.m;
     let mut comp_id = vec![usize::MAX; m];
     let mut comps: Vec<Vec<usize>> = Vec::new();
@@ -420,33 +423,45 @@ fn solve_county_grouping(
     );
     auto_pin_detached_exclaves(&mut prob);
 
+    let high_budget = dbudget >= 120_000;
     let eff_restarts = if m > 1200 {
-        restarts.min(3)
+        restarts.min(if high_budget { 8 } else { 3 })
     } else if m > 800 {
-        restarts.min(5)
+        restarts.min(if high_budget { 12 } else { 5 })
     } else if m > 350 {
-        restarts.min(9)
+        restarts.min(if high_budget { 16 } else { 9 })
     } else if m > 200 {
-        restarts.min(14)
+        restarts.min(if high_budget { 20 } else { 14 })
     } else {
         restarts
     };
     let eff_iters = if m > 1200 {
-        3500
+        if high_budget {
+            5000
+        } else {
+            3500
+        }
     } else if m > 800 {
-        4500
+        if high_budget {
+            5500
+        } else {
+            4500
+        }
     } else if m > 350 {
-        5000
+        if high_budget {
+            6000
+        } else {
+            5000
+        }
     } else {
-        iters.min(5500)
+        iters.min(if high_budget { 6500 } else { 5500 })
     };
-    let primal = solve_primal_2way(&prob, eff_restarts, eff_iters, seed);
-    let da_cap = if ctx.g.seats >= 13 { 180 } else { 350 };
-    if dbudget > 0 && m <= da_cap {
-        solve_dual_astar(&prob, primal, dbudget)
+    let da_cap = if ctx.g.seats >= 13 && !high_budget {
+        180
     } else {
-        primal
-    }
+        350
+    };
+    solve_multilevel_2way(&prob, None, eff_restarts, eff_iters, dbudget, da_cap, seed)
 }
 
 /// Carves a single split Level-1 unit into two contiguous pieces strictly enforcing Rule 5
@@ -622,7 +637,10 @@ fn try_single_subunit_splits(
         })
         .collect();
     candidates.sort_by_key(|&(_, p)| std::cmp::Reverse(p));
-    let cand_cap = if g.seats >= 13 {
+    let high_budget = req.dual_budget >= 120_000;
+    let cand_cap = if high_budget {
+        20
+    } else if g.seats >= 13 {
         if c_vtds.len() > 200 {
             6
         } else {
@@ -634,7 +652,7 @@ fn try_single_subunit_splits(
     candidates.truncate(cand_cap);
 
     for (ci, &(split_ui, _)) in candidates.iter().enumerate() {
-        if g.seats >= 13 {
+        if g.seats >= 13 && !high_budget {
             let el = t_carve.elapsed().as_secs_f64();
             if (best.is_some() && el >= 3.0) || el >= 7.5 {
                 break;
@@ -989,12 +1007,16 @@ fn carve_vtd_subset_kway(
     Some(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_2opt_recom_grouping(
     g: &StateGraph,
     assign: &[usize],
     county_dists: &[Vec<usize>],
     d1: usize,
     d2: usize,
+    collapse_all_l2: bool,
+    extra_split_county: Option<usize>,
+    max_m: usize,
 ) -> Option<(Vec<i32>, Vec<i8>, usize)> {
     let mut strict_c = Vec::new();
     let mut split_strict = Vec::new();
@@ -1008,7 +1030,7 @@ fn build_2opt_recom_grouping(
             continue;
         }
         if ds.iter().all(|&d| d == d1 || d == d2) {
-            if ds.len() == 2 && !g.macro_is_water[c] {
+            if (ds.len() == 2 || extra_split_county == Some(c)) && !g.macro_is_water[c] {
                 split_strict.push(c);
             } else {
                 strict_c.push(c);
@@ -1022,7 +1044,7 @@ fn build_2opt_recom_grouping(
             }
         }
     }
-    if split_strict.len() > 1 {
+    if split_strict.len() > 2 {
         return None;
     }
 
@@ -1054,7 +1076,7 @@ fn build_2opt_recom_grouping(
         m += 1;
     }
 
-    if let Some(&c_sp) = split_strict.first() {
+    for &c_sp in &split_strict {
         let r5 = build_county_rule5_units(g, c_sp);
         if r5.atomic_units.is_empty() {
             for &v in &g.macro_vtds[c_sp] {
@@ -1063,10 +1085,23 @@ fn build_2opt_recom_grouping(
                 m += 1;
             }
         } else {
+            // If this is a newly opened split county, allow splitting its largest splittable
+            // L2 sub-unit (unless collapse_all_l2 is requested, which tries a clean 0-L2-split).
+            let open_expand_ui = if extra_split_county == Some(c_sp) && !collapse_all_l2 {
+                r5.atomic_units
+                    .iter()
+                    .enumerate()
+                    .filter(|&(ui, unit)| !r5.atomic_indiv[ui] && unit.len() >= 2)
+                    .max_by_key(|(_, unit)| unit.iter().map(|&v| g.pop[v]).sum::<i64>())
+                    .map(|(ui, _)| ui)
+            } else {
+                None
+            };
             for (ui, unit) in r5.atomic_units.iter().enumerate() {
                 let first_d = assign[unit[0]];
-                let is_cur_split =
-                    !r5.atomic_indiv[ui] && unit.iter().any(|&v| assign[v] != first_d);
+                let is_cur_split = !collapse_all_l2
+                    && !r5.atomic_indiv[ui]
+                    && (unit.iter().any(|&v| assign[v] != first_d) || open_expand_ui == Some(ui));
                 if is_cur_split {
                     for &v in unit {
                         vg[v] = m as i32;
@@ -1089,20 +1124,22 @@ fn build_2opt_recom_grouping(
         }
     }
 
-    (2..=350).contains(&m).then_some((vg, pinned_vec, m))
+    (2..=max_m).contains(&m).then_some((vg, pinned_vec, m))
 }
 
-fn exact_2opt_recom_pair(
+#[allow(clippy::too_many_arguments)]
+fn solve_2opt_recom_grouping(
     g: &StateGraph,
     assign: &[usize],
-    county_dists: &[Vec<usize>],
+    vg: &[i32],
+    pinned_vec: Vec<i8>,
+    m: usize,
     d1: usize,
     d2: usize,
     dual_budget: usize,
+    ultra: bool,
     seed: u64,
 ) -> Option<Vec<usize>> {
-    let (vg, pinned_vec, m) = build_2opt_recom_grouping(g, assign, county_dists, d1, d2)?;
-
     let mut pair_pop = 0i64;
     for v in 0..g.n {
         if vg[v] >= 0 {
@@ -1118,7 +1155,7 @@ fn exact_2opt_recom_pair(
     let prob = build_subproblem_from_vtd_groups(
         g,
         SubProblemSpec {
-            vtd_group: &vg,
+            vtd_group: vg,
             m,
             lo_a,
             hi_a,
@@ -1129,27 +1166,87 @@ fn exact_2opt_recom_pair(
     );
 
     let mut init_side = vec![0u8; m];
+    let mut group_uniform = true;
+    let mut seen_side = vec![2u8; m];
     for v in 0..g.n {
         if vg[v] >= 0 {
-            init_side[vg[v] as usize] = u8::from(assign[v] != d1);
+            let gi = vg[v] as usize;
+            let s = u8::from(assign[v] != d1);
+            if seen_side[gi] == 2 {
+                seen_side[gi] = s;
+                init_side[gi] = s;
+            } else if seen_side[gi] != s {
+                group_uniform = false;
+            }
         }
     }
-    let init_sol = prob.is_feasible(&init_side).map_or_else(
-        || solve_primal_2way(&prob, 16, 2000, seed),
-        |pa| {
+    let cur_pair_cut = {
+        let mut c = 0.0;
+        for &(u, v, _, w) in &g.edges {
+            if vg[u] >= 0 && vg[v] >= 0 && assign[u] != assign[v] {
+                c += w;
+            }
+        }
+        c
+    };
+    let init_side_ref = group_uniform.then_some(init_side.as_slice());
+    let init_sol = if group_uniform {
+        prob.is_feasible(&init_side).map(|pa| {
             let c = prob.eval_cost(&init_side);
-            Some(CutSolution {
-                side: init_side,
+            CutSolution {
+                side: init_side.clone(),
                 pop_a: pa,
                 cost: c,
                 proven_optimal: false,
-            })
-        },
-    );
-    let init_cost = init_sol.as_ref().map_or(f64::INFINITY, |s| s.cost);
+            }
+        })
+    } else {
+        None
+    };
 
-    let sol = solve_dual_astar(&prob, init_sol, dual_budget)?;
-    if sol.cost + 1e-6 >= init_cost {
+    let restarts = if ultra {
+        if m <= 350 {
+            26
+        } else {
+            20
+        }
+    } else if m <= 250 {
+        12
+    } else {
+        8
+    };
+    let iters = if ultra {
+        if m > 900 {
+            28_000
+        } else if m > 350 {
+            18_000
+        } else {
+            10_000
+        }
+    } else {
+        3_500
+    };
+    let da_cap = if ultra { 440 } else { 360 };
+    let multi = solve_multilevel_2way(
+        &prob,
+        init_side_ref,
+        restarts,
+        iters,
+        dual_budget,
+        da_cap,
+        seed,
+    );
+    let (mut sol, from_init) = match (init_sol, multi) {
+        (Some(a), Some(b)) if b.cost + 1e-6 < a.cost => (b, false),
+        (Some(a), _) => (a, true),
+        (None, Some(b)) => (b, false),
+        (None, None) => return None,
+    };
+    if from_init && dual_budget > 0 && m > da_cap {
+        sol = polish_seam_corridor_dual_astar(&prob, &sol, dual_budget);
+    }
+
+    if sol.cost + 1e-6 >= cur_pair_cut {
         return None;
     }
 
@@ -1166,15 +1263,88 @@ fn exact_2opt_recom_pair(
     Some(cand)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn exact_2opt_recom_pair(
+    g: &StateGraph,
+    assign: &[usize],
+    county_dists: &[Vec<usize>],
+    d1: usize,
+    d2: usize,
+    dual_budget: usize,
+    ultra: bool,
+    seed: u64,
+) -> Option<Vec<usize>> {
+    let max_m = if ultra { 1800 } else { 350 };
+    if let Some((vg, pinned_vec, m)) =
+        build_2opt_recom_grouping(g, assign, county_dists, d1, d2, false, None, max_m)
+    {
+        if let Some(cand) = solve_2opt_recom_grouping(
+            g,
+            assign,
+            &vg,
+            pinned_vec,
+            m,
+            d1,
+            d2,
+            dual_budget,
+            ultra,
+            seed,
+        ) {
+            return Some(cand);
+        }
+    }
+    if ultra {
+        if let Some((vg, pinned_vec, m)) =
+            build_2opt_recom_grouping(g, assign, county_dists, d1, d2, true, None, max_m)
+        {
+            return solve_2opt_recom_grouping(
+                g,
+                assign,
+                &vg,
+                pinned_vec,
+                m,
+                d1,
+                d2,
+                dual_budget / 2,
+                ultra,
+                seed ^ 0x55aa_1234,
+            );
+        }
+    }
+    None
+}
+
+/// Configuration for [`lns_polish_full_plan_with_opts`].
+#[derive(Clone, Copy, Debug)]
+pub struct LnsOptions {
+    /// Enforce strict Rule 5 sub-unit preservation.
+    pub strict_rule5: bool,
+    /// Optional Rule 4 split ceiling (`None` defaults to `max(current_splits, seats - 1)` in
+    /// ultra mode or `current_splits` otherwise).
+    pub max_splits: Option<usize>,
+    /// Maximum outer LNS rounds.
+    pub max_rounds: usize,
+    /// Wall-clock time limit in seconds.
+    pub limit_s: f64,
+    /// Enable ultra-mode passes (intra-mega-county `ReCom`, split-opening 2-opt, 3-district
+    /// ruin-and-recreate, deeper Dual-A* budgets, and full VTD border swap sweeps).
+    pub ultra: bool,
+    /// Deterministic PRNG seed.
+    pub seed: u64,
+}
+
+#[allow(clippy::struct_excessive_bools)]
 struct LnsCtx<'a> {
     g: &'a StateGraph,
     strict_rule5: bool,
+    ultra: bool,
     max_splits_allowed: usize,
     init_strict_r3: bool,
     init_r5: bool,
     t_start: Instant,
     limit_s: f64,
     cache: Option<&'a CarveCache>,
+    pool: Option<&'a DistrictPool>,
 }
 
 impl LnsCtx<'_> {
@@ -1195,6 +1365,14 @@ impl LnsCtx<'_> {
             None
         }
     }
+
+    fn accept(&self, assign: &mut Vec<usize>, cur_cut: &mut f64, cand: Vec<usize>, nc: f64) {
+        if let Some(pl) = self.pool {
+            pl.record_plan(self.g, &cand);
+        }
+        *assign = cand;
+        *cur_cut = nc;
+    }
 }
 
 fn lns_pass_recarve_split_counties(
@@ -1207,12 +1385,17 @@ fn lns_pass_recarve_split_counties(
     round_seed: u64,
 ) -> bool {
     let g = ctx.g;
-    for c in 0..g.n_macro {
+    let mut split_cs: Vec<usize> = (0..g.n_macro)
+        .filter(|&c| county_dists[c].len() == 2 && !g.macro_is_water[c])
+        .collect();
+    if split_cs.len() > 1 {
+        let rot = (round_seed as usize) % split_cs.len();
+        split_cs.rotate_left(rot);
+    }
+
+    for c in split_cs {
         if ctx.timed_out() {
             break;
-        }
-        if county_dists[c].len() != 2 || g.macro_is_water[c] {
-            continue;
         }
         let d1 = county_dists[c][0];
         let d2 = county_dists[c][1];
@@ -1256,8 +1439,7 @@ fn lns_pass_recarve_split_counties(
                 cand[v] = if s == 0 { d1 } else { d2 };
             }
             if let Some(nc) = ctx.is_legal_improvement(&cand, *cur_cut) {
-                *assign = cand;
-                *cur_cut = nc;
+                ctx.accept(assign, cur_cut, cand, nc);
                 return true;
             }
         }
@@ -1282,6 +1464,10 @@ fn lns_pass_2opt_recom(
     }
     let mut pair_list: Vec<(usize, usize)> = adj_pairs.into_iter().collect();
     pair_list.sort_unstable();
+    if pair_list.len() > 1 {
+        let rot = (round_seed as usize) % pair_list.len();
+        pair_list.rotate_left(rot);
+    }
 
     for (pi, &(d1, d2)) in pair_list.iter().enumerate() {
         if ctx.timed_out() {
@@ -1294,13 +1480,810 @@ fn lns_pass_2opt_recom(
             d1,
             d2,
             db_d,
+            ctx.ultra,
             round_seed ^ (pi as u64 * 97),
         ) {
             if let Some(nc) = ctx.is_legal_improvement(&cand, *cur_cut) {
-                *assign = cand;
-                *cur_cut = nc;
+                ctx.accept(assign, cur_cut, cand, nc);
                 return true;
             }
+        }
+    }
+    false
+}
+
+fn build_intra_county_pair_grouping(
+    g: &StateGraph,
+    assign: &[usize],
+    c: usize,
+    setup: &IntraCountyPairSetup,
+    collapse_all: bool,
+) -> (Vec<i32>, usize) {
+    let mut vg = vec![-1i32; g.n];
+    for &v in &setup.ext_a {
+        vg[v] = -2;
+    }
+    for &v in &setup.ext_b {
+        vg[v] = -3;
+    }
+
+    let r5 = build_county_rule5_units(g, c);
+    let mut m = 0usize;
+    let mut placed = HashSet::with_capacity(setup.sub_set.len());
+
+    for (ui, unit) in r5.atomic_units.iter().enumerate() {
+        let in_sub: Vec<usize> = unit
+            .iter()
+            .copied()
+            .filter(|v| setup.sub_set.contains(v))
+            .collect();
+        if in_sub.is_empty() {
+            continue;
+        }
+        let first_d = assign[in_sub[0]];
+        let is_cur_split = in_sub.iter().any(|&v| assign[v] != first_d);
+        let should_expand =
+            !r5.atomic_indiv[ui] && in_sub.len() >= 2 && !collapse_all && is_cur_split;
+        if should_expand {
+            for &v in &in_sub {
+                vg[v] = m as i32;
+                placed.insert(v);
+                m += 1;
+            }
+        } else {
+            for &v in &in_sub {
+                vg[v] = m as i32;
+                placed.insert(v);
+            }
+            m += 1;
+        }
+    }
+    for &v in &r5.free_vtds {
+        if setup.sub_set.contains(&v) && placed.insert(v) {
+            vg[v] = m as i32;
+            m += 1;
+        }
+    }
+    for &v in &setup.sub_vtds {
+        if placed.insert(v) {
+            vg[v] = m as i32;
+            m += 1;
+        }
+    }
+    (vg, m)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_solve_intra_county_grouping(
+    ctx: &LnsCtx<'_>,
+    assign: &[usize],
+    sub_vtds: &[usize],
+    ext_a: &HashSet<usize>,
+    ext_b: &HashSet<usize>,
+    vg: &[i32],
+    m: usize,
+    lo_a: i64,
+    hi_a: i64,
+    d1: usize,
+    d2: usize,
+    db_e: usize,
+    seed: u64,
+) -> Option<(Vec<usize>, f64)> {
+    let g = ctx.g;
+    if !(2..=2800).contains(&m) {
+        return None;
+    }
+    let ext_a_comps = if ext_a.is_empty() {
+        Vec::new()
+    } else {
+        find_external_components(g, ext_a)
+    };
+    let ext_b_comps = if ext_b.is_empty() {
+        Vec::new()
+    } else {
+        find_external_components(g, ext_b)
+    };
+    let mut pinned = vec![-1i8; m];
+    pin_unique_bridge_groups(g, &ext_a_comps, vg, &mut pinned, 0);
+    pin_unique_bridge_groups(g, &ext_b_comps, vg, &mut pinned, 1);
+
+    let mut prob = build_subproblem_from_vtd_groups(
+        g,
+        SubProblemSpec {
+            vtd_group: vg,
+            m,
+            lo_a,
+            hi_a,
+            pinned,
+            require_touch_a: !ext_a.is_empty(),
+            require_touch_b: !ext_b.is_empty(),
+        },
+    );
+    auto_pin_detached_exclaves(&mut prob);
+
+    let mut init_side = vec![0u8; m];
+    let mut seen_side = vec![2u8; m];
+    let mut uniform = true;
+    for &v in sub_vtds {
+        let gi = vg[v] as usize;
+        let s = u8::from(assign[v] != d1);
+        if seen_side[gi] == 2 {
+            seen_side[gi] = s;
+            init_side[gi] = s;
+        } else if seen_side[gi] != s {
+            uniform = false;
+        }
+    }
+    let init_side_ref = uniform.then_some(init_side.as_slice());
+    let init_sol = if uniform {
+        prob.is_feasible(&init_side).map(|pa| {
+            let cost = prob.eval_cost(&init_side);
+            CutSolution {
+                side: init_side.clone(),
+                pop_a: pa,
+                cost,
+                proven_optimal: false,
+            }
+        })
+    } else {
+        None
+    };
+
+    let (restarts, iters) = if ctx.ultra {
+        if m > 900 {
+            (24, 30_000)
+        } else if m > 400 {
+            (24, 22_000)
+        } else {
+            (22, 14_000)
+        }
+    } else if m > 400 {
+        (10, 6_000)
+    } else {
+        (14, 5_000)
+    };
+    let da_cap = if ctx.ultra { 440 } else { 360 };
+    let multi = solve_multilevel_2way(&prob, init_side_ref, restarts, iters, db_e, da_cap, seed);
+    let (mut sol, from_init) = match (init_sol, multi) {
+        (Some(a), Some(b)) if b.cost + 1e-6 < a.cost => (b, false),
+        (Some(a), _) => (a, true),
+        (None, Some(b)) => (b, false),
+        (None, None) => return None,
+    };
+    if from_init && db_e > 0 && m > da_cap {
+        sol = polish_seam_corridor_dual_astar(&prob, &sol, db_e);
+    }
+
+    let mut cand = assign.to_vec();
+    for &v in sub_vtds {
+        cand[v] = if sol.side[vg[v] as usize] == 0 {
+            d1
+        } else {
+            d2
+        };
+    }
+    let cur_cut = g.cut_length(assign);
+    let nc = ctx.is_legal_improvement(&cand, cur_cut)?;
+    Some((cand, nc))
+}
+
+struct IntraCountyPairSetup {
+    sub_vtds: Vec<usize>,
+    sub_set: HashSet<usize>,
+    ext_a: HashSet<usize>,
+    ext_b: HashSet<usize>,
+    lo_a: i64,
+    hi_a: i64,
+}
+
+impl IntraCountyPairSetup {
+    fn build(
+        g: &StateGraph,
+        assign: &[usize],
+        c: usize,
+        d1: usize,
+        d2: usize,
+        min_vtds: usize,
+    ) -> Option<Self> {
+        let mut sub_vtds = Vec::new();
+        let mut sub_pop = 0i64;
+        for &v in &g.macro_vtds[c] {
+            if assign[v] == d1 || assign[v] == d2 {
+                sub_vtds.push(v);
+                sub_pop += g.pop[v];
+            }
+        }
+        if sub_vtds.len() < min_vtds {
+            return None;
+        }
+        let sub_set: HashSet<usize> = sub_vtds.iter().copied().collect();
+        let (mut ext_a, mut ext_b) = (HashSet::new(), HashSet::new());
+        let (mut base1, mut base2) = (0i64, 0i64);
+        for v in 0..g.n {
+            if g.macro_of_vtd[v] == c {
+                continue;
+            }
+            if assign[v] == d1 {
+                ext_a.insert(v);
+                base1 += g.pop[v];
+            } else if assign[v] == d2 {
+                ext_b.insert(v);
+                base2 += g.pop[v];
+            }
+        }
+        let lo_a = (g.lo_pop - base1).max(sub_pop - (g.hi_pop - base2)).max(0);
+        let hi_a = (g.hi_pop - base1)
+            .min(sub_pop - (g.lo_pop - base2))
+            .min(sub_pop);
+        if lo_a > hi_a || hi_a == 0 || lo_a == sub_pop {
+            return None;
+        }
+        Some(Self {
+            sub_vtds,
+            sub_set,
+            ext_a,
+            ext_b,
+            lo_a,
+            hi_a,
+        })
+    }
+
+    fn build_problem(
+        &self,
+        g: &StateGraph,
+        assign: &[usize],
+        c: usize,
+        collapse_all: bool,
+    ) -> Option<(Vec<i32>, SubProblem)> {
+        let (vg, m) = build_intra_county_pair_grouping(g, assign, c, self, collapse_all);
+        if !(2..=2800).contains(&m) {
+            return None;
+        }
+        let mut pinned = vec![-1i8; m];
+        if !self.ext_a.is_empty() {
+            pin_unique_bridge_groups(
+                g,
+                &find_external_components(g, &self.ext_a),
+                &vg,
+                &mut pinned,
+                0,
+            );
+        }
+        if !self.ext_b.is_empty() {
+            pin_unique_bridge_groups(
+                g,
+                &find_external_components(g, &self.ext_b),
+                &vg,
+                &mut pinned,
+                1,
+            );
+        }
+        let mut prob = build_subproblem_from_vtd_groups(
+            g,
+            SubProblemSpec {
+                vtd_group: &vg,
+                m,
+                lo_a: self.lo_a,
+                hi_a: self.hi_a,
+                pinned,
+                require_touch_a: !self.ext_a.is_empty(),
+                require_touch_b: !self.ext_b.is_empty(),
+            },
+        );
+        auto_pin_detached_exclaves(&mut prob);
+        Some((vg, prob))
+    }
+}
+
+/// Pass E: Intra-mega-county and multi-split-county 2-opt `ReCom`!
+///
+/// Re-optimizes every adjacent district pair `(d1, d2)` sharing a county touched by `>= 2`
+/// districts (critical for mega-counties with 3–13+ districts like Los Angeles, Cook, Harris,
+/// Maricopa, Dallas, San Diego, Orange, Miami-Dade, Queens, Kings, etc.).
+fn lns_pass_multi_split_pair(
+    ctx: &LnsCtx<'_>,
+    assign: &mut Vec<usize>,
+    county_dists: &[Vec<usize>],
+    cur_cut: &mut f64,
+    db_e: usize,
+    round_seed: u64,
+) -> bool {
+    let g = ctx.g;
+    let mut multi_cs: Vec<usize> = (0..g.n_macro)
+        .filter(|&c| county_dists[c].len() >= 3 && !g.macro_is_water[c])
+        .collect();
+    if multi_cs.is_empty() {
+        return false;
+    }
+    if multi_cs.len() > 1 {
+        let rot = (round_seed as usize) % multi_cs.len();
+        multi_cs.rotate_left(rot);
+    }
+
+    for c in multi_cs {
+        if ctx.timed_out() {
+            break;
+        }
+        let mut pair_set: HashSet<(usize, usize)> = HashSet::new();
+        for &u in &g.macro_vtds[c] {
+            let du = assign[u];
+            for e in &g.adj[u] {
+                if g.macro_of_vtd[e.to] == c && assign[e.to] != du {
+                    pair_set.insert((du.min(assign[e.to]), du.max(assign[e.to])));
+                }
+            }
+        }
+        let mut pairs: Vec<(usize, usize)> = pair_set.into_iter().collect();
+        pairs.sort_unstable();
+        if pairs.len() > 1 {
+            let rot = ((round_seed ^ (c as u64 * 131)) as usize) % pairs.len();
+            pairs.rotate_left(rot);
+        }
+
+        for (pi, &(d1, d2)) in pairs.iter().enumerate() {
+            if ctx.timed_out() {
+                break;
+            }
+            let Some(setup) = IntraCountyPairSetup::build(g, assign, c, d1, d2, 4) else {
+                continue;
+            };
+            let pair_seed = round_seed ^ ((c as u64) * 7919 + (pi as u64) * 1009);
+            let (vg, m) = build_intra_county_pair_grouping(g, assign, c, &setup, false);
+            if let Some((cand, nc)) = try_solve_intra_county_grouping(
+                ctx,
+                assign,
+                &setup.sub_vtds,
+                &setup.ext_a,
+                &setup.ext_b,
+                &vg,
+                m,
+                setup.lo_a,
+                setup.hi_a,
+                d1,
+                d2,
+                db_e,
+                pair_seed,
+            ) {
+                ctx.accept(assign, cur_cut, cand, nc);
+                return true;
+            }
+
+            // In ultra mode, also try collapsing all L2s (0-L2-split) to eliminate redundant sub-unit splits
+            if ctx.ultra {
+                let (vg0, m0) = build_intra_county_pair_grouping(g, assign, c, &setup, true);
+                if m0 != m {
+                    if let Some((cand, nc)) = try_solve_intra_county_grouping(
+                        ctx,
+                        assign,
+                        &setup.sub_vtds,
+                        &setup.ext_a,
+                        &setup.ext_b,
+                        &vg0,
+                        m0,
+                        setup.lo_a,
+                        setup.hi_a,
+                        d1,
+                        d2,
+                        db_e / 2,
+                        pair_seed ^ 0x2222,
+                    ) {
+                        ctx.accept(assign, cur_cut, cand, nc);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+type PairBorderMap = HashMap<(usize, usize), (Vec<(f64, usize)>, Vec<(f64, usize)>)>;
+
+/// Pass G: Exhaustive Rule-4/5-safe unit border 1-flip and coupled 2-unit border swap sweep.
+///
+/// Exhausts all greedy 1-unit flips and non-overlapping 2-unit swaps within a single call so
+/// outer LNS rounds are never starved by individual VTD flips on large states (e.g. CA, TX).
+#[allow(clippy::too_many_lines)]
+fn lns_pass_vtd_border_polish(
+    ctx: &LnsCtx<'_>,
+    assign: &mut [usize],
+    county_dists: &[Vec<usize>],
+    dist_pops_in: &[i64],
+    cur_cut: &mut f64,
+) -> bool {
+    let g = ctx.g;
+    let mut units: Vec<Vec<usize>> = Vec::new();
+    let mut vtd_unit = vec![usize::MAX; g.n];
+
+    for c in 0..g.n_macro {
+        if g.macro_is_water[c] || g.macro_vtds[c].is_empty() {
+            continue;
+        }
+        if county_dists[c].len() == 1 {
+            let ui = units.len();
+            for &v in &g.macro_vtds[c] {
+                vtd_unit[v] = ui;
+            }
+            units.push(g.macro_vtds[c].clone());
+        } else {
+            let r5 = build_county_rule5_units(g, c);
+            let mut placed = HashSet::with_capacity(g.macro_vtds[c].len());
+            for (ai, unit) in r5.atomic_units.iter().enumerate() {
+                if unit.is_empty() {
+                    continue;
+                }
+                let first_d = assign[unit[0]];
+                let is_split = !r5.atomic_indiv[ai] && unit.iter().any(|&v| assign[v] != first_d);
+                if is_split {
+                    for &v in unit {
+                        let ui = units.len();
+                        vtd_unit[v] = ui;
+                        placed.insert(v);
+                        units.push(vec![v]);
+                    }
+                } else {
+                    let ui = units.len();
+                    for &v in unit {
+                        vtd_unit[v] = ui;
+                        placed.insert(v);
+                    }
+                    units.push(unit.clone());
+                }
+            }
+            for &v in &r5.free_vtds {
+                if placed.insert(v) {
+                    let ui = units.len();
+                    vtd_unit[v] = ui;
+                    units.push(vec![v]);
+                }
+            }
+            for &v in &g.macro_vtds[c] {
+                if placed.insert(v) {
+                    let ui = units.len();
+                    vtd_unit[v] = ui;
+                    units.push(vec![v]);
+                }
+            }
+        }
+    }
+
+    let nu = units.len();
+    if nu < 2 {
+        return false;
+    }
+    let mut dist_pops = dist_pops_in.to_vec();
+    let mut u_dist = vec![0usize; nu];
+    let mut u_pop = vec![0i64; nu];
+    for (ui, vs) in units.iter().enumerate() {
+        u_dist[ui] = assign[vs[0]];
+        u_pop[ui] = vs.iter().map(|&v| g.pop[v]).sum();
+    }
+
+    let mut u_adj_map: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); nu];
+    let mut u_ext_edges: Vec<Vec<(usize, f64)>> = vec![Vec::new(); nu];
+    for &(u, v, _, w) in &g.edges {
+        let uu = vtd_unit[u];
+        let uv = vtd_unit[v];
+        if uu != usize::MAX && uv != usize::MAX {
+            if uu != uv {
+                *u_adj_map[uu].entry(uv).or_insert(0.0) += w;
+                *u_adj_map[uv].entry(uu).or_insert(0.0) += w;
+            }
+        } else if uu != usize::MAX {
+            u_ext_edges[uu].push((v, w));
+        } else if uv != usize::MAX {
+            u_ext_edges[uv].push((u, w));
+        }
+    }
+    let u_adj: Vec<Vec<(usize, f64)>> = u_adj_map
+        .into_iter()
+        .map(|m| m.into_iter().collect())
+        .collect();
+
+    let saved_assign = assign.to_vec();
+    let old_cut = *cur_cut;
+    let mut any_improved = false;
+
+    // Step G1: Exhaustive greedy 1-unit border flips in-place (checking only the 2 touched districts)
+    for _sweep in 0..24 {
+        let mut sweep_improved = false;
+        for ui in 0..nu {
+            if ctx.timed_out() {
+                break;
+            }
+            let d1 = u_dist[ui];
+            let p1 = u_pop[ui];
+            if dist_pops[d1] - p1 < g.lo_pop {
+                continue;
+            }
+            let mut w_same = 0.0;
+            let mut w_other: BTreeMap<usize, f64> = BTreeMap::new();
+            for &(nb, w) in &u_adj[ui] {
+                let dn = u_dist[nb];
+                if dn == d1 {
+                    w_same += w;
+                } else {
+                    *w_other.entry(dn).or_insert(0.0) += w;
+                }
+            }
+            for &(ext_v, w) in &u_ext_edges[ui] {
+                let dn = assign[ext_v];
+                if dn == d1 {
+                    w_same += w;
+                } else {
+                    *w_other.entry(dn).or_insert(0.0) += w;
+                }
+            }
+            let mut best_d2: Option<(f64, usize)> = None;
+            for (d2, w_to_d2) in w_other {
+                let d_cut = w_same - w_to_d2;
+                if d_cut < -1e-6
+                    && dist_pops[d2] + p1 <= g.hi_pop
+                    && best_d2.is_none_or(|b| {
+                        d_cut < b.0 - 1e-12 || ((d_cut - b.0).abs() <= 1e-12 && d2 < b.1)
+                    })
+                {
+                    best_d2 = Some((d_cut, d2));
+                }
+            }
+            if let Some((_d_cut, d2)) = best_d2 {
+                for &v in &units[ui] {
+                    assign[v] = d2;
+                }
+                let legal = g.district_is_contiguous(assign, d1)
+                    && g.district_is_contiguous(assign, d2)
+                    && g.count_l1_splits(assign) <= ctx.max_splits_allowed
+                    && g.satisfies_rule3(assign, ctx.init_strict_r3)
+                    && (!ctx.init_r5 || g.satisfies_rule5(assign));
+                if legal {
+                    u_dist[ui] = d2;
+                    dist_pops[d1] -= p1;
+                    dist_pops[d2] += p1;
+                    sweep_improved = true;
+                    any_improved = true;
+                } else {
+                    for &v in &units[ui] {
+                        assign[v] = d1;
+                    }
+                }
+            }
+        }
+        if !sweep_improved || ctx.timed_out() {
+            break;
+        }
+    }
+
+    // Step G2: Coupled 2-unit border swaps across all adjacent district pairs (d1, d2)
+    let mut bnd_by_pair: PairBorderMap = HashMap::new();
+    for ui in 0..nu {
+        let d1 = u_dist[ui];
+        let mut w_same = 0.0;
+        let mut w_other: BTreeMap<usize, f64> = BTreeMap::new();
+        for &(nb, w) in &u_adj[ui] {
+            let dn = u_dist[nb];
+            if dn == d1 {
+                w_same += w;
+            } else {
+                *w_other.entry(dn).or_insert(0.0) += w;
+            }
+        }
+        for &(ext_v, w) in &u_ext_edges[ui] {
+            let dn = assign[ext_v];
+            if dn == d1 {
+                w_same += w;
+            } else {
+                *w_other.entry(dn).or_insert(0.0) += w;
+            }
+        }
+        for (d2, w_to_d2) in w_other {
+            let single_dc = w_same - w_to_d2;
+            if d1 < d2 {
+                bnd_by_pair
+                    .entry((d1, d2))
+                    .or_default()
+                    .0
+                    .push((single_dc, ui));
+            } else {
+                bnd_by_pair
+                    .entry((d2, d1))
+                    .or_default()
+                    .1
+                    .push((single_dc, ui));
+            }
+        }
+    }
+
+    let cap = if ctx.ultra { 50 } else { 20 };
+    let mut used_unit = vec![false; nu];
+    let mut sorted_pairs: Vec<_> = bnd_by_pair.into_iter().collect();
+    sorted_pairs.sort_unstable_by_key(|(pair, _)| *pair);
+    for ((d1, d2), (mut b1, mut b2)) in sorted_pairs {
+        if ctx.timed_out() {
+            break;
+        }
+        if b1.is_empty() || b2.is_empty() {
+            continue;
+        }
+        b1.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        b2.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        b1.truncate(cap);
+        b2.truncate(cap);
+
+        'pair_swaps: for &(dc1, u1) in &b1 {
+            if used_unit[u1] || u_dist[u1] != d1 {
+                continue;
+            }
+            let p1 = u_pop[u1];
+            for &(dc2, u2) in &b2 {
+                if used_unit[u2] || u_dist[u2] != d2 {
+                    continue;
+                }
+                let p2 = u_pop[u2];
+                let np1 = dist_pops[d1] - p1 + p2;
+                let np2 = dist_pops[d2] - p2 + p1;
+                if np1 < g.lo_pop || np1 > g.hi_pop || np2 < g.lo_pop || np2 > g.hi_pop {
+                    continue;
+                }
+                let w12 = u_adj[u1]
+                    .binary_search_by_key(&u2, |&(nb, _)| nb)
+                    .map_or(0.0, |idx| u_adj[u1][idx].1);
+                let est_dc = dc1 + dc2 + 2.0 * w12;
+                if est_dc < -1e-6 {
+                    for &v in &units[u1] {
+                        assign[v] = d2;
+                    }
+                    for &v in &units[u2] {
+                        assign[v] = d1;
+                    }
+                    let legal = g.district_is_contiguous(assign, d1)
+                        && g.district_is_contiguous(assign, d2)
+                        && g.count_l1_splits(assign) <= ctx.max_splits_allowed
+                        && g.satisfies_rule3(assign, ctx.init_strict_r3)
+                        && (!ctx.init_r5 || g.satisfies_rule5(assign));
+                    if legal {
+                        u_dist[u1] = d2;
+                        u_dist[u2] = d1;
+                        used_unit[u1] = true;
+                        used_unit[u2] = true;
+                        // Invalidate all neighbors whose precomputed dc1/dc2 changed!
+                        for &(nb, _) in &u_adj[u1] {
+                            used_unit[nb] = true;
+                        }
+                        for &(nb, _) in &u_adj[u2] {
+                            used_unit[nb] = true;
+                        }
+                        dist_pops[d1] = np1;
+                        dist_pops[d2] = np2;
+                        any_improved = true;
+                        continue 'pair_swaps;
+                    }
+                    for &v in &units[u1] {
+                        assign[v] = d1;
+                    }
+                    for &v in &units[u2] {
+                        assign[v] = d2;
+                    }
+                }
+            }
+        }
+    }
+
+    if any_improved {
+        let new_cut = g.cut_length(assign);
+        if new_cut + 1e-6 < old_cut {
+            *cur_cut = new_cut;
+            if let Some(pl) = ctx.pool {
+                pl.record_plan(g, assign);
+            }
+            return true;
+        }
+        assign.copy_from_slice(&saved_assign);
+    }
+    false
+}
+
+/// Pass F: 3-district ruin-and-recreate LNS to break Y-junction / triple-point local optima.
+fn lns_pass_3opt_ruin_recreate(
+    ctx: &LnsCtx<'_>,
+    assign: &mut Vec<usize>,
+    cur_cut: &mut f64,
+    round_seed: u64,
+) -> bool {
+    let g = ctx.g;
+    if g.seats < 3 || !ctx.ultra {
+        return false;
+    }
+
+    let mut d_adj: Vec<HashSet<usize>> = vec![HashSet::new(); g.seats];
+    for &(u, v, in_dra, _) in &g.edges {
+        if in_dra && assign[u] != assign[v] {
+            d_adj[assign[u]].insert(assign[v]);
+            d_adj[assign[v]].insert(assign[u]);
+        }
+    }
+
+    let mut triangles: Vec<(usize, usize, usize)> = Vec::new();
+    let mut paths: Vec<(usize, usize, usize)> = Vec::new();
+    let mut seen_t: HashSet<(usize, usize, usize)> = HashSet::new();
+
+    for d1 in 0..g.seats {
+        for &d2 in &d_adj[d1] {
+            if d2 <= d1 {
+                continue;
+            }
+            for &d3 in &d_adj[d2] {
+                if d3 == d1 {
+                    continue;
+                }
+                let mut arr = [d1, d2, d3];
+                arr.sort_unstable();
+                let key: (usize, usize, usize) = arr.into();
+                if !seen_t.insert(key) {
+                    continue;
+                }
+                if d_adj[d1].contains(&d3) {
+                    triangles.push(key);
+                } else {
+                    paths.push(key);
+                }
+            }
+        }
+    }
+    triangles.sort_unstable();
+    paths.sort_unstable();
+
+    let mut rng = Rng::new(round_seed ^ 0x3333_7777);
+    let shuffle = |vec: &mut Vec<(usize, usize, usize)>, rng: &mut Rng| {
+        for i in (1..vec.len()).rev() {
+            let j = rng.next_usize(i + 1);
+            vec.swap(i, j);
+        }
+    };
+    shuffle(&mut triangles, &mut rng);
+    shuffle(&mut paths, &mut rng);
+    triangles.extend(paths);
+    triangles.truncate(20);
+
+    for (ti, &(d1, d2, d3)) in triangles.iter().enumerate() {
+        if ctx.timed_out() {
+            break;
+        }
+        let mut sub_vtds = Vec::new();
+        let mut first_l1: i32 = -2;
+        let mut all_same_l1 = true;
+        for (v, &d) in assign.iter().enumerate() {
+            if d == d1 || d == d2 || d == d3 {
+                sub_vtds.push(v);
+                let c = g.l1[v];
+                if c >= 0 {
+                    if first_l1 == -2 {
+                        first_l1 = c;
+                    } else if first_l1 != c {
+                        all_same_l1 = false;
+                    }
+                }
+            }
+        }
+        if sub_vtds.len() < 6 {
+            continue;
+        }
+        let Ok((sub_g, map_v)) = g.extract_subgraph(&sub_vtds, 3, all_same_l1) else {
+            continue;
+        };
+        let tseed = round_seed ^ ((ti as u64 + 1) * 0x9e37_79b9);
+        let Some(sub_assign) =
+            repartition_3seat_subgraph(&sub_g, ctx.strict_rule5, ctx.ultra, tseed)
+        else {
+            continue;
+        };
+        let mut cand = assign.clone();
+        let map_d = [d1, d2, d3];
+        for (i, &ov) in map_v.iter().enumerate() {
+            cand[ov] = map_d[sub_assign[i]];
+        }
+        if let Some(nc) = ctx.is_legal_improvement(&cand, *cur_cut) {
+            ctx.accept(assign, cur_cut, cand, nc);
+            return true;
         }
     }
     false
@@ -1357,8 +2340,7 @@ fn lns_pass_county_shift(
             }
             if tpop1 >= g.lo_pop && tpop1 <= g.hi_pop && tpop2 >= g.lo_pop && tpop2 <= g.hi_pop {
                 if let Some(nc) = ctx.is_legal_improvement(&temp_assign, *cur_cut) {
-                    *assign = temp_assign;
-                    *cur_cut = nc;
+                    ctx.accept(assign, cur_cut, temp_assign, nc);
                     return true;
                 }
             }
@@ -1415,8 +2397,7 @@ fn lns_pass_county_shift(
                         cand[v] = if s == 0 { other_d } else { target_d };
                     }
                     if let Some(nc) = ctx.is_legal_improvement(&cand, *cur_cut) {
-                        *assign = cand;
-                        *cur_cut = nc;
+                        ctx.accept(assign, cur_cut, cand, nc);
                         return true;
                     }
                 }
@@ -1464,46 +2445,307 @@ fn lns_pass_water_units(ctx: &LnsCtx<'_>, assign: &mut [usize], cur_cut: &mut f6
     improved
 }
 
-/// Exact 2-district Large Neighborhood Search (LNS) polish on a valid VTD plan.
+/// Pass H: Split-opening 2-opt `ReCom` when unused county/town splits remain (`splits < max_splits`).
 ///
-/// Runs four passes per round:
-/// - **Pass A**: Re-carve every county split strictly between 2 districts (Dual-A* + Dinic).
-/// - **Pass D**: Exact 2-opt planar Dual-A* `ReCom` across every adjacent district pair.
-/// - **Pass B**: County-shift LNS (unsplit one county and split a neighboring donor county).
-/// - **Pass C**: Reassign offshore water VTD groups (`l1 == -1`).
+/// Ranks unsplit border counties along inter-district seams by shared boundary length and tests
+/// opening a Rule-5-legal split inside the county whenever doing so strictly reduces perimeter.
+fn lns_pass_open_split_2opt(
+    ctx: &LnsCtx<'_>,
+    assign: &mut Vec<usize>,
+    county_dists: &[Vec<usize>],
+    cur_cut: &mut f64,
+    db_h: usize,
+    round_seed: u64,
+) -> bool {
+    let g = ctx.g;
+    if !ctx.ultra || g.count_l1_splits(assign) >= ctx.max_splits_allowed {
+        return false;
+    }
+
+    let mut seam_w: HashMap<(usize, usize, usize), f64> = HashMap::new();
+    for &(u, v, in_dra, w) in &g.edges {
+        if !in_dra || assign[u] == assign[v] {
+            continue;
+        }
+        let du = assign[u];
+        let dv = assign[v];
+        let pair = (du.min(dv), du.max(dv));
+        for &node in &[u, v] {
+            let c = g.macro_of_vtd[node];
+            if county_dists[c].len() == 1
+                && !g.macro_is_water[c]
+                && g.macro_vtds[c].len() >= 4
+                && g.req_whole_seats.get(c).copied().unwrap_or(0) == 0
+            {
+                *seam_w.entry((c, pair.0, pair.1)).or_insert(0.0) += w;
+            }
+        }
+    }
+
+    let mut cands: Vec<(f64, usize, usize, usize)> = seam_w
+        .into_iter()
+        .map(|((c, d1, d2), w)| (w, c, d1, d2))
+        .collect();
+    cands.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    cands.truncate(36);
+    if cands.len() > 1 {
+        let rot = (round_seed as usize) % cands.len().min(8);
+        cands.rotate_left(rot);
+    }
+
+    for (ci, &(_, c_open, d1, d2)) in cands.iter().enumerate() {
+        if ctx.timed_out() {
+            break;
+        }
+        let cseed = round_seed ^ ((c_open as u64 + 1) * 1009 + (ci as u64) * 313);
+        // Try 0-L2-split first (cleanest), then allow splitting the largest splittable L2 sub-unit
+        for collapse_l2 in [true, false] {
+            if ctx.timed_out() {
+                break;
+            }
+            if let Some((vg, pinned_vec, m)) = build_2opt_recom_grouping(
+                g,
+                assign,
+                county_dists,
+                d1,
+                d2,
+                collapse_l2,
+                Some(c_open),
+                1800,
+            ) {
+                if let Some(cand) = solve_2opt_recom_grouping(
+                    g,
+                    assign,
+                    &vg,
+                    pinned_vec,
+                    m,
+                    d1,
+                    d2,
+                    db_h,
+                    true,
+                    cseed ^ (u64::from(collapse_l2) * 0x5151),
+                ) {
+                    if let Some(nc) = ctx.is_legal_improvement(&cand, *cur_cut) {
+                        ctx.accept(assign, cur_cut, cand, nc);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn kick_pair_candidate(
+    g: &StateGraph,
+    assign: &[usize],
+    county_dists: &[Vec<usize>],
+    d1: usize,
+    d2: usize,
+    kseed: u64,
+) -> Option<Vec<usize>> {
+    if let Some((vg, pinned_vec, m)) =
+        build_2opt_recom_grouping(g, assign, county_dists, d1, d2, false, None, 1800)
+    {
+        let pair_pop: i64 = (0..g.n).filter(|&v| vg[v] >= 0).map(|v| g.pop[v]).sum();
+        let lo_a = g.lo_pop.max(pair_pop - g.hi_pop);
+        let hi_a = g.hi_pop.min(pair_pop - g.lo_pop);
+        if lo_a > hi_a {
+            return None;
+        }
+        let prob = build_subproblem_from_vtd_groups(
+            g,
+            SubProblemSpec {
+                vtd_group: &vg,
+                m,
+                lo_a,
+                hi_a,
+                pinned: pinned_vec,
+                require_touch_a: false,
+                require_touch_b: false,
+            },
+        );
+        return solve_primal_2way(&prob, 6, 8_000, kseed).map(|sol| {
+            let mut cand = assign.to_vec();
+            for v in 0..g.n {
+                if vg[v] >= 0 {
+                    cand[v] = if sol.side[vg[v] as usize] == 0 {
+                        d1
+                    } else {
+                        d2
+                    };
+                }
+            }
+            cand
+        });
+    }
+    let c = (0..g.n_macro).find(|&c| {
+        !g.macro_is_water[c]
+            && county_dists[c].len() >= 3
+            && county_dists[c].contains(&d1)
+            && county_dists[c].contains(&d2)
+    })?;
+    let setup = IntraCountyPairSetup::build(g, assign, c, d1, d2, 8)?;
+    let (vg, prob) = setup.build_problem(g, assign, c, false)?;
+    solve_primal_2way(&prob, 6, 10_000, kseed).map(|sol| {
+        let mut cand = assign.to_vec();
+        for &v in &setup.sub_vtds {
+            cand[v] = if sol.side[vg[v] as usize] == 0 {
+                d1
+            } else {
+                d2
+            };
+        }
+        cand
+    })
+}
+
+/// Applies a controlled, Rule 1–5 legal basin-escape perturbation ("kick") to `assign` for
+/// multi-basin Iterated Local Search (ILS).
 ///
-/// Strictly preserves Rules 1–5 (never increases county splits or breaks contiguity/Rule 3/Rule 5).
-pub fn lns_polish_full_plan(
+/// Randomly re-partitions 1–2 adjacent district pairs (either cross-county or inside a
+/// multi-district mega-county) from fresh primal seeds, accepting moves that differ materially
+/// from `assign` while staying within `max_rel_slack` (e.g. `0.025` = +2.5% cut tolerance).
+/// Returns `true` if at least one legal perturbation was applied.
+pub fn lns_kick_plan(
     g: &StateGraph,
     assign: &mut Vec<usize>,
     strict_rule5: bool,
-    max_rounds: usize,
+    max_splits: Option<usize>,
+    max_rel_slack: f64,
     seed: u64,
+    pool: Option<&DistrictPool>,
+) -> bool {
+    if g.seats < 2 {
+        return false;
+    }
+    let init_strict_r3 = g.satisfies_rule3(assign, true);
+    let init_r5 = strict_rule5 && g.satisfies_rule5(assign);
+    let max_splits_allowed = max_splits
+        .unwrap_or_else(|| g.seats.saturating_sub(1))
+        .max(g.count_l1_splits(assign));
+    let mut cur_cut = g.cut_length(assign);
+    let slack_m = (cur_cut * max_rel_slack).min(80_000.0);
+
+    let mut county_dists: Vec<Vec<usize>> = vec![Vec::new(); g.n_macro];
+    for (v, &d) in assign.iter().enumerate() {
+        let c = g.macro_of_vtd[v];
+        if !county_dists[c].contains(&d) {
+            county_dists[c].push(d);
+        }
+    }
+
+    let mut adj_pairs: HashSet<(usize, usize)> = HashSet::new();
+    for &(u, v, in_dra, _) in &g.edges {
+        if in_dra && assign[u] != assign[v] {
+            adj_pairs.insert((assign[u].min(assign[v]), assign[u].max(assign[v])));
+        }
+    }
+    let mut pairs: Vec<(usize, usize)> = adj_pairs.into_iter().collect();
+    pairs.sort_unstable();
+    let mut rng = Rng::new(seed ^ 0x6c62_272e_07bb_0142);
+    for i in (1..pairs.len()).rev() {
+        let j = rng.next_usize(i + 1);
+        pairs.swap(i, j);
+    }
+
+    let target_kicks = if g.seats >= 12 { 2 } else { 1 };
+    let mut applied = 0usize;
+
+    for (pi, &(d1, d2)) in pairs.iter().take(16).enumerate() {
+        if applied >= target_kicks {
+            break;
+        }
+        let kseed = seed ^ ((pi as u64 + 1) * 0x9e37_79b9);
+        let cand_opt = kick_pair_candidate(g, assign, &county_dists, d1, d2, kseed);
+
+        if let Some(cand) = cand_opt {
+            let diff_cnt = cand
+                .iter()
+                .zip(assign.iter())
+                .filter(|(&a, &b)| a != b)
+                .count();
+            if diff_cnt < 6 {
+                continue;
+            }
+            let nc = g.cut_length(&cand);
+            if nc <= cur_cut + slack_m
+                && g.district_is_contiguous(&cand, d1)
+                && g.district_is_contiguous(&cand, d2)
+                && g.count_l1_splits(&cand) <= max_splits_allowed
+                && g.satisfies_rule3(&cand, init_strict_r3)
+                && (!init_r5 || g.satisfies_rule5(&cand))
+            {
+                if let Some(pl) = pool {
+                    pl.record_plan(g, &cand);
+                }
+                *assign = cand;
+                cur_cut = nc;
+                applied += 1;
+                for cd in &mut county_dists {
+                    cd.clear();
+                }
+                for (v, &d) in assign.iter().enumerate() {
+                    let c = g.macro_of_vtd[v];
+                    if !county_dists[c].contains(&d) {
+                        county_dists[c].push(d);
+                    }
+                }
+            }
+        }
+    }
+    applied > 0
+}
+
+/// Configurable Large Neighborhood Search (LNS) polish with intra-mega-county `ReCom`,
+/// split-opening 2-opt, 3-district ruin-and-recreate, exhaustive border unit swaps, and
+/// optional [`DistrictPool`] harvesting.
+pub fn lns_polish_full_plan_with_opts(
+    g: &StateGraph,
+    assign: &mut Vec<usize>,
+    opts: LnsOptions,
     cache: Option<&CarveCache>,
+    pool: Option<&DistrictPool>,
 ) -> f64 {
     let mut cur_cut = g.cut_length(assign);
+    let init_splits = g.count_l1_splits(assign);
+    let max_splits_allowed = opts
+        .max_splits
+        .unwrap_or_else(|| {
+            if opts.ultra {
+                g.seats.saturating_sub(1)
+            } else {
+                init_splits
+            }
+        })
+        .max(init_splits);
     let ctx = LnsCtx {
         g,
-        strict_rule5,
-        max_splits_allowed: g.count_l1_splits(assign),
+        strict_rule5: opts.strict_rule5,
+        ultra: opts.ultra,
+        max_splits_allowed,
         init_strict_r3: g.satisfies_rule3(assign, true),
-        init_r5: strict_rule5 && g.satisfies_rule5(assign),
+        init_r5: opts.strict_rule5 && g.satisfies_rule5(assign),
         t_start: Instant::now(),
-        limit_s: if g.seats >= 25 {
-            30.0
-        } else if g.seats >= 13 {
-            22.0
-        } else {
-            60.0
-        },
+        limit_s: opts.limit_s,
         cache,
+        pool,
     };
 
-    let db_a = if g.seats >= 13 { 25_000 } else { 250_000 };
-    let db_d = if g.seats >= 13 { 20_000 } else { 200_000 };
-    let db_b = if g.seats >= 13 { 12_000 } else { 150_000 };
+    let (db_a, db_d, db_e, db_b) = if opts.ultra {
+        (300_000, 260_000, 260_000, 180_000)
+    } else if g.seats >= 13 {
+        (25_000, 20_000, 30_000, 12_000)
+    } else {
+        (250_000, 200_000, 150_000, 150_000)
+    };
 
-    for round in 0..max_rounds {
+    for round in 0..opts.max_rounds {
         if ctx.timed_out() {
             break;
         }
@@ -1518,7 +2760,11 @@ pub fn lns_polish_full_plan(
             dist_pops[d] += g.pop[v];
         }
 
-        let r_seed_a = seed ^ ((round as u64) * 99_991);
+        if lns_pass_vtd_border_polish(&ctx, assign, &county_dists, &dist_pops, &mut cur_cut) {
+            continue;
+        }
+
+        let r_seed_a = opts.seed ^ ((round as u64) * 99_991);
         if lns_pass_recarve_split_counties(
             &ctx,
             assign,
@@ -1531,22 +2777,338 @@ pub fn lns_polish_full_plan(
             continue;
         }
 
-        let r_seed_d = seed ^ ((round as u64) * 31_337);
+        let r_seed_e = opts.seed ^ ((round as u64) * 53_173);
+        if lns_pass_multi_split_pair(&ctx, assign, &county_dists, &mut cur_cut, db_e, r_seed_e) {
+            continue;
+        }
+
+        let r_seed_d = opts.seed ^ ((round as u64) * 31_337);
         if lns_pass_2opt_recom(&ctx, assign, &county_dists, &mut cur_cut, db_d, r_seed_d) {
             continue;
         }
 
-        let r_seed_b = seed ^ ((round as u64) * 777);
+        let r_seed_h = opts.seed ^ ((round as u64) * 41_117);
+        if lns_pass_open_split_2opt(
+            &ctx,
+            assign,
+            &county_dists,
+            &mut cur_cut,
+            db_d / 2,
+            r_seed_h,
+        ) {
+            continue;
+        }
+
+        if lns_pass_cyclic_ejection(&ctx, assign, &county_dists, &mut cur_cut) {
+            continue;
+        }
+
+        let r_seed_b = opts.seed ^ ((round as u64) * 777);
         if lns_pass_county_shift(&ctx, assign, &county_dists, &mut cur_cut, db_b, r_seed_b) {
             continue;
         }
 
-        if !lns_pass_water_units(&ctx, assign, &mut cur_cut) {
+        if lns_pass_water_units(&ctx, assign, &mut cur_cut) {
+            continue;
+        }
+
+        let r_seed_f = opts.seed ^ ((round as u64) * 19_997);
+        if !lns_pass_3opt_ruin_recreate(&ctx, assign, &mut cur_cut, r_seed_f) {
             break;
         }
     }
 
     cur_cut
+}
+
+struct EjectionEdge {
+    delta_cut: f64,
+    vtds: Vec<usize>,
+}
+
+fn find_negative_cycle(k: usize, edges: &[(usize, usize, f64)]) -> Option<Vec<(usize, usize)>> {
+    if k < 3 || edges.is_empty() {
+        return None;
+    }
+    let mut dist = vec![0.0f64; k];
+    let mut parent = vec![usize::MAX; k];
+    let mut relaxed: Vec<usize> = Vec::new();
+
+    for iter in 0..k {
+        let mut any = false;
+        if iter + 1 == k {
+            relaxed.clear();
+        }
+        for &(u, v, w) in edges {
+            if dist[u] + w < dist[v] - 1e-3 {
+                dist[v] = dist[u] + w;
+                parent[v] = u;
+                any = true;
+                if iter + 1 == k {
+                    relaxed.push(v);
+                }
+            }
+        }
+        if !any {
+            return None;
+        }
+    }
+
+    let mut seen_anchor = vec![false; k];
+    for start_v in relaxed {
+        let mut cur = start_v;
+        for _ in 0..k {
+            cur = parent[cur];
+            if cur == usize::MAX {
+                break;
+            }
+        }
+        if cur == usize::MAX || seen_anchor[cur] {
+            continue;
+        }
+        seen_anchor[cur] = true;
+        let start = cur;
+        let mut cycle_nodes = vec![start];
+        cur = parent[start];
+        while cur != start && cycle_nodes.len() <= 8 {
+            if cur == usize::MAX {
+                break;
+            }
+            cycle_nodes.push(cur);
+            cur = parent[cur];
+        }
+        if cur == start && (3..=6).contains(&cycle_nodes.len()) {
+            cycle_nodes.reverse();
+            let mut cycle_edges = Vec::with_capacity(cycle_nodes.len());
+            for i in 0..cycle_nodes.len() {
+                cycle_edges.push((cycle_nodes[i], cycle_nodes[(i + 1) % cycle_nodes.len()]));
+            }
+            return Some(cycle_edges);
+        }
+    }
+    None
+}
+
+fn evaluate_ejection_unit(
+    g: &StateGraph,
+    assign: &mut [usize],
+    vtds: &[usize],
+    d1: usize,
+    best_edges: &mut BTreeMap<(usize, usize), EjectionEdge>,
+) {
+    let mut w_same = 0.0;
+    let mut w_to: BTreeMap<usize, f64> = BTreeMap::new();
+    let vset: HashSet<usize> = vtds.iter().copied().collect();
+    for &u in vtds {
+        for e in &g.adj[u] {
+            if vset.contains(&e.to) {
+                continue;
+            }
+            let dn = assign[e.to];
+            if dn == d1 {
+                w_same += e.w;
+            } else {
+                *w_to.entry(dn).or_insert(0.0) += e.w;
+            }
+        }
+    }
+    let Some(&first_d2) = w_to.keys().next() else {
+        return;
+    };
+    for &v in vtds {
+        assign[v] = first_d2;
+    }
+    let stays_contig = g.district_is_contiguous(assign, d1);
+    for &v in vtds {
+        assign[v] = d1;
+    }
+    if !stays_contig {
+        return;
+    }
+    for (d2, wt) in w_to {
+        let dc = w_same - wt;
+        let replace = best_edges
+            .get(&(d1, d2))
+            .is_none_or(|cur| dc + 1e-6 < cur.delta_cut);
+        if replace {
+            best_edges.insert(
+                (d1, d2),
+                EjectionEdge {
+                    delta_cut: dc,
+                    vtds: vtds.to_vec(),
+                },
+            );
+        }
+    }
+}
+
+fn collect_ejection_edges_for_quantum(
+    g: &StateGraph,
+    assign: &[usize],
+    county_dists: &[Vec<usize>],
+    lo_q: i64,
+    hi_q: i64,
+    scratch: &mut [usize],
+) -> BTreeMap<(usize, usize), EjectionEdge> {
+    let mut best_edges: BTreeMap<(usize, usize), EjectionEdge> = BTreeMap::new();
+    for c in 0..g.n_macro {
+        if g.macro_is_water[c] {
+            continue;
+        }
+        if county_dists[c].len() == 1 {
+            if g.req_whole_seats.get(c).copied().unwrap_or(0) == 0
+                && (lo_q..=hi_q).contains(&g.macro_pop[c])
+            {
+                let d1 = county_dists[c][0];
+                evaluate_ejection_unit(g, scratch, &g.macro_vtds[c], d1, &mut best_edges);
+            }
+        } else if county_dists[c].len() >= 2 {
+            let r5 = build_county_rule5_units(g, c);
+            for unit in &r5.atomic_units {
+                if unit.is_empty() {
+                    continue;
+                }
+                let d1 = assign[unit[0]];
+                if unit.iter().all(|&v| assign[v] == d1) {
+                    let upop: i64 = unit.iter().map(|&v| g.pop[v]).sum();
+                    if (lo_q..=hi_q).contains(&upop) {
+                        evaluate_ejection_unit(g, scratch, unit, d1, &mut best_edges);
+                    }
+                }
+            }
+            for &v in &r5.free_vtds {
+                if (lo_q..=hi_q).contains(&g.pop[v]) {
+                    evaluate_ejection_unit(g, scratch, &[v], assign[v], &mut best_edges);
+                }
+            }
+        }
+    }
+    best_edges
+}
+
+/// Pass I: Cyclic Ejection Chains (Bellman-Ford multi-district population flow transfers, L=3..6).
+fn lns_pass_cyclic_ejection(
+    ctx: &LnsCtx<'_>,
+    assign: &mut Vec<usize>,
+    county_dists: &[Vec<usize>],
+    cur_cut: &mut f64,
+) -> bool {
+    let g = ctx.g;
+    if g.seats < 3 || !ctx.ultra {
+        return false;
+    }
+
+    let mut quanta: Vec<i64> = vec![8_000, 22_000, 55_000, 110_000];
+    let mut border_cpops: Vec<i64> = (0..g.n_macro)
+        .filter(|&c| {
+            county_dists[c].len() == 1
+                && !g.macro_is_water[c]
+                && g.req_whole_seats.get(c).copied().unwrap_or(0) == 0
+                && (2_500..=250_000).contains(&g.macro_pop[c])
+        })
+        .map(|c| g.macro_pop[c])
+        .collect();
+    border_cpops.sort_unstable();
+    border_cpops.dedup();
+    for step_idx in 0..4usize {
+        if !border_cpops.is_empty() {
+            quanta.push(border_cpops[(step_idx * border_cpops.len()) / 4]);
+        }
+    }
+    quanta.sort_unstable();
+    quanta.dedup();
+
+    let mut scratch = assign.clone();
+    for q in quanta {
+        if ctx.timed_out() {
+            break;
+        }
+        let pop_band = (g.hi_pop - g.lo_pop).max(1);
+        let tol = (q / 12).min(pop_band * 2).max(pop_band);
+        let best_edges = collect_ejection_edges_for_quantum(
+            g,
+            assign,
+            county_dists,
+            (q - tol).max(1),
+            q + tol,
+            &mut scratch,
+        );
+        let bf_edges: Vec<(usize, usize, f64)> = best_edges
+            .iter()
+            .map(|(&(u, v), e)| (u, v, e.delta_cut))
+            .collect();
+        let Some(cycle) = find_negative_cycle(g.seats, &bf_edges) else {
+            continue;
+        };
+
+        let mut cand = assign.clone();
+        let mut touched = HashSet::new();
+        let mut disjoint = true;
+        for &(d1, d2) in &cycle {
+            let Some(edge) = best_edges.get(&(d1, d2)) else {
+                disjoint = false;
+                break;
+            };
+            for &v in &edge.vtds {
+                if !touched.insert(v) {
+                    disjoint = false;
+                    break;
+                }
+                cand[v] = d2;
+            }
+        }
+        if !disjoint {
+            continue;
+        }
+        let mut pops = vec![0i64; g.seats];
+        for (v, &d) in cand.iter().enumerate() {
+            pops[d] += g.pop[v];
+        }
+        if pops.iter().any(|&p| p < g.lo_pop || p > g.hi_pop) {
+            continue;
+        }
+        if let Some(nc) = ctx.is_legal_improvement(&cand, *cur_cut) {
+            ctx.accept(assign, cur_cut, cand, nc);
+            return true;
+        }
+    }
+    false
+}
+
+/// Exact 2-district Large Neighborhood Search (LNS) polish on a valid VTD plan.
+///
+/// Runs complementary passes per round (border swaps, 2-way split county re-carving,
+/// intra-mega-county 2-opt `ReCom`, cross-county 2-opt `ReCom`, county-shift LNS, and water
+/// reassignment) while strictly preserving Rules 1–5.
+pub fn lns_polish_full_plan(
+    g: &StateGraph,
+    assign: &mut Vec<usize>,
+    strict_rule5: bool,
+    max_rounds: usize,
+    seed: u64,
+    cache: Option<&CarveCache>,
+) -> f64 {
+    let limit_s = if g.seats >= 25 {
+        30.0
+    } else if g.seats >= 13 {
+        22.0
+    } else {
+        60.0
+    };
+    lns_polish_full_plan_with_opts(
+        g,
+        assign,
+        LnsOptions {
+            strict_rule5,
+            max_splits: None,
+            max_rounds,
+            limit_s,
+            ultra: false,
+            seed,
+        },
+        cache,
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -1572,5 +3134,15 @@ mod tests {
             assert_eq!(res.pop_a, 500);
             assert!((res.cost - 42.5).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn bellman_ford_detects_negative_3cycle() {
+        let edges = vec![(0, 1, 5.0), (1, 2, -10.0), (2, 0, 2.0), (0, 2, 10.0)];
+        let cyc = find_negative_cycle(3, &edges);
+        assert_eq!(cyc.as_ref().map(Vec::len), Some(3));
+
+        let pos_edges = vec![(0, 1, 5.0), (1, 2, 2.0), (2, 0, 1.0)];
+        assert!(find_negative_cycle(3, &pos_edges).is_none());
     }
 }

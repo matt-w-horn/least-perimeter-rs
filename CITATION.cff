@@ -2,8 +2,8 @@ cff-version: 1.2.0
 title: "least-perimeter: Zero-Dependency Rust Solver and Exact Optimality Certifier for Least-Perimeter Congressional Redistricting"
 message: "If you use this software or reference the generated districting benchmarks, please cite it using the metadata below."
 type: software
-version: "1.0.0"
-date-released: "2026-12-12"
+version: "1.1.0"
+date-released: "2026-12-15"
 repository-code: "https://github.com/matt-w-horn/least-perimeter-rs"
 url: "https://github.com/matt-w-horn/least-perimeter-rs"
 license:
@@ -16,9 +16,9 @@ abstract: >-
   A zero-dependency, memory-safe (#![forbid(unsafe_code)]) Rust library and CLI
   for computing least-perimeter U.S. Congressional district plans under strict
   contiguity, ±0.1% population deviation, whole-county/municipality preservation,
-  and minimal county-split constraints, together with exact optimality
-  certification via planar dual-graph A*, BitSet512 branch-and-bound, and
-  combinatorial pigeonhole pruning.
+  and minimal county-split constraints, combining graph-geodesic Kantorovich
+  power diagrams, multi-trajectory Iterated Local Search, planar dual-graph A*,
+  BitSet512 branch-and-bound, and exact optimality certification.
 keywords:
   - redistricting
   - graph-partitioning
@@ -175,6 +175,33 @@ references:
         given-names: "Kiem-Phong"
     year: 1991
     url: "http://www.isthe.com/chongo/tech/comp/fnv/"
+  - type: article
+    title: "Power Diagrams: Properties, Algorithms and Applications"
+    authors:
+      - family-names: "Aurenhammer"
+        given-names: "Franz"
+    journal: "SIAM Journal on Computing"
+    volume: 16
+    issue: 1
+    start: 78
+    end: 96
+    year: 1987
+    doi: "10.1137/0216006"
+  - type: article
+    title: "Minkowski-Type Theorems and Least-Squares Clustering"
+    authors:
+      - family-names: "Aurenhammer"
+        given-names: "Franz"
+      - family-names: "Hoffmann"
+        given-names: "Friedrich"
+      - family-names: "Aronov"
+        given-names: "Boris"
+    journal: "Algorithmica"
+    volume: 20
+    issue: 1
+    start: 61
+    end: 76
+    year: 1998
   - type: generic
     title: "Least-Perimeter Redistricting Competition Rules"
     authors:
