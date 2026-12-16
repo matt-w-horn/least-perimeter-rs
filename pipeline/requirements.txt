@@ -1,0 +1,10 @@
+geopandas>=1.0
+highspy>=1.8
+networkx>=3.2
+numpy>=1.26
+pyogrio>=0.10
+pyproj>=3.6
+pyshp>=2.3
+requests>=2.31
+scipy>=1.13
+shapely>=2.0

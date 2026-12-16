@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-16
+
+### Breaking Changes
+- **Single-Metric `graph.txt` v3 Format:** Hardcoded DRA 2020 VTD WGS84 ellipsoidal geodesic perimeter (`dra_geod`), removing `Metric`, `Rule3Threshold`, `TigerGeod`, `DraHav`, duplicate TIGER planar dual edges, `sole_link_waiver`, and `l2_is_contig`. Replaced `WAIVERS` trailers with `POP_EXEMPT` (for Cobb County, GA).
+- **Removed Obsolete CLI & Library API:** Removed `--metric`, `--rule3-threshold`, `--pure-perimeter`, `--also-1split`, `--relaxed-rule5`, `SolveOutcome::one_split_comparison`, and the obsolete 0-split `K >= 3` solver/prover subsystem (~2,450 lines removed). Added `--lock-whole-l1` (`SolveConfig::lock_whole_l1`).
+
+### Added
+- **Exact $O(V)$ Per-Block Forest Acyclicity (`src/graph.rs`):** Enforces Wasserman's Dec 15 FAQ Rule 4 (`splits_b <= k_b - 1` per whole-county block $\iff$ acyclic county–district bipartite forest) and Rule 5 (per-block MCD forest acyclicity across the 11 fully subdivided MCD states) across all LNS, Pass H, Rule 3, MBO, and validation paths.
+- **Complete Donut-Hole Planar Dual-A* (`src/dual_cut.rs`) & Two-Level Exact Prover (`src/prover.rs`):** Evaluates 1-edge self-loops, 2-edge parallel digons, and $\ge 3$-edge interior/boundary-tangent cycles with 100% sound simple-path Pareto-subset dominance (`ExactSimpleDomTable`), primal-barrier trapped-population pruning, forced-edge reduction, and macro-first decomposition (proving Rhode Island globally optimal in `0.01s`, Maine in `0.00s`, New Hampshire in `0.01s`, Montana in `0.28s`, and West Virginia in `0.91s`).
+- **Native `POP_EXEMPT` Decomposition (`src/lib.rs`, `src/rule3.rs`):** Locks exempt whole-county districts (Cobb County, GA per FAQ 7) with full `DistrictPool::merge_remapped` forwarding so set-partitioning receives all remainder basins.
+- **Consolidated 10-Script Python Pipeline (`pipeline/`):** End-to-end DRA/TIGER ingest (including DRA default prison-adjusted `T_20_CENS_ADJ_Total` in `CA, MD, NJ, NV, PA, VA, WA`, VA enclaved independent city contraction, COUSUB congruence auditing in the 11 MCD states, and FAQ 4 non-contiguous land + seam water-block Dinic splitting), independent raw-data verification (`verify.py`), minimal-cycle set-partitioning (`set_partition_ultra.py`), unified seam/chain/water MIP polish (`polish_mip.py`), and exact HiGHS 2-seat & Benders certifiers (`exclude = ["pipeline/"]` keeps the Rust crate 0-dependency).
+
+### Fixed
+- **Rule 3 Exact Integer Arithmetic (`src/graph.rs`):** Replaced floating-point quota division with exact `i128` `(pop * seats) / total_pop` (FAQ 9: Cook County, IL `7 -> 6`, DeKalb County, GA `1 -> 0`).
+- **Prover Bugs (`src/prover.rs`, `src/dual_cut.rs`):** Fixed inverted `strict_rule5` condition that previously skipped legal 1-MCD-split groupings in 2-seat counties (cutting New Hampshire by 13.48 mi to `800.48 mi`), stopped silently swallowing unproven dual subproblems via typed `DualAstarOutcome`, and made warm-start validation reject any non-compliant CSV.
+- **Multi-Block Rule 3 & Forest-Safe LNS (`src/rule3.rs`, `src/micro_solver.rs`, `src/mbo_anneal.rs`):** Allowed balanced multi-component remainders after mega-county core carving, made Pass H strictly block-bridging (`block_id[d1] != block_id[d2]`), and routed G1/G2, water-unit polish, kicks, and MBO through centralized `StateGraph::is_feasible_plan`.
+
 ## [1.1.0] - 2026-12-15
 
 ### Added

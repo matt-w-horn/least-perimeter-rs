@@ -28,10 +28,6 @@ pub enum SolverError {
         /// Human-readable description of the parse error.
         message: String,
     },
-    /// Unrecognized boundary-length metric identifier.
-    InvalidMetric(String),
-    /// Unrecognized Rule 3 whole-county threshold mode.
-    InvalidRule3Threshold(String),
     /// Invalid solver configuration parameters.
     InvalidConfig(String),
     /// Invalid command-line arguments.
@@ -70,14 +66,6 @@ impl fmt::Display for SolverError {
             Self::InvalidGeoidsFormat { message } => {
                 write!(f, "invalid GEOIDs format: {message}")
             }
-            Self::InvalidMetric(raw) => write!(
-                f,
-                "invalid metric '{raw}': expected one of 'dra_geod', 'dra_hav', or 'tiger_geod'"
-            ),
-            Self::InvalidRule3Threshold(raw) => write!(
-                f,
-                "invalid Rule 3 threshold '{raw}': expected 'target' or 'min_pop'"
-            ),
             Self::InvalidConfig(msg) => write!(f, "invalid configuration: {msg}"),
             Self::InvalidCli(msg) => write!(f, "invalid CLI arguments: {msg}"),
             Self::NoFeasiblePlan(msg) => write!(f, "no feasible plan found: {msg}"),
@@ -115,14 +103,11 @@ mod tests {
         assert!(io_err.to_string().contains("missing.txt"));
         assert!(io_err.source().is_some());
 
-        let metric_err = SolverError::InvalidMetric("bad".to_string());
-        assert!(metric_err.to_string().contains("dra_geod"));
-        assert!(metric_err.source().is_none());
-
         let graph_err = SolverError::InvalidGraphFormat {
             line: 7,
             message: "expected integer".to_string(),
         };
         assert!(graph_err.to_string().contains("line 7"));
+        assert!(graph_err.source().is_none());
     }
 }

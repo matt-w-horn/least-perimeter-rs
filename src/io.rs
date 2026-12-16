@@ -2,7 +2,7 @@
 
 use crate::error::{Result, SolverError};
 use crate::graph::StateGraph;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -127,10 +127,10 @@ pub fn write_dra_csv(
             assign.len()
         )));
     }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| SolverError::io(parent, e))?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| SolverError::io(parent, e))?;
     }
     let file = File::create(path).map_err(|e| SolverError::io(path, e))?;
     let mut writer = BufWriter::new(file);
@@ -145,14 +145,25 @@ pub fn write_dra_csv(
 /// Loads a DRA precinct assignment CSV (`GEOID20,District`, 1-based districts) and aligns it
 /// with `geoids`, returning a 0-based `Vec<usize>` assignment of length `geoids.len()`.
 ///
+/// Rejects unknown extra GEOIDs, duplicate GEOIDs, missing GEOIDs, and out-of-range districts.
+///
 /// # Errors
 ///
 /// Returns [`SolverError::Io`] if the file cannot be read, or [`SolverError::ValidationFailed`]
-/// if rows are malformed, district IDs are outside `1..=seats`, or any GEOID is missing.
+/// if rows are malformed, unknown, duplicated, out of range, or incomplete.
 pub fn load_dra_csv(path: impl AsRef<Path>, geoids: &[String], seats: usize) -> Result<Vec<usize>> {
     let path = path.as_ref();
     let content = fs::read_to_string(path).map_err(|e| SolverError::io(path, e))?;
-    let mut gid_to_idx = std::collections::HashMap::with_capacity(geoids.len());
+    parse_dra_csv_str(&content, geoids, seats, &path.display().to_string())
+}
+
+fn parse_dra_csv_str(
+    content: &str,
+    geoids: &[String],
+    seats: usize,
+    label: &str,
+) -> Result<Vec<usize>> {
+    let mut gid_to_idx: HashMap<&str, usize> = HashMap::with_capacity(geoids.len());
     for (idx, gid) in geoids.iter().enumerate() {
         gid_to_idx.insert(gid.as_str(), idx);
     }
@@ -174,40 +185,45 @@ pub fn load_dra_csv(path: impl AsRef<Path>, geoids: &[String], seats: usize) -> 
         };
         let Some(dist_raw) = parts.next().map(str::trim) else {
             return Err(SolverError::ValidationFailed(format!(
-                "malformed CSV row {} in {}: '{line}'",
+                "malformed CSV row {} in {label}: '{line}'",
                 line_no + 1,
-                path.display()
             )));
         };
-        if let Some(&idx) = gid_to_idx.get(gid) {
-            let d1: usize = dist_raw.parse().map_err(|_| {
-                SolverError::ValidationFailed(format!(
-                    "invalid district integer '{dist_raw}' at row {} in {}",
-                    line_no + 1,
-                    path.display()
-                ))
-            })?;
-            if d1 == 0 || d1 > seats {
-                return Err(SolverError::ValidationFailed(format!(
-                    "district {d1} out of range 1..={seats} for GEOID {gid} in {}",
-                    path.display()
-                )));
-            }
-            if assign[idx] != usize::MAX {
-                return Err(SolverError::ValidationFailed(format!(
-                    "duplicate GEOID {gid} at row {} in {}",
-                    line_no + 1,
-                    path.display()
-                )));
-            }
-            filled += 1;
-            assign[idx] = d1 - 1;
+        if parts.next().is_some() {
+            return Err(SolverError::ValidationFailed(format!(
+                "unexpected extra CSV column at row {} in {label}: '{line}'",
+                line_no + 1,
+            )));
         }
+        let Some(&idx) = gid_to_idx.get(gid) else {
+            return Err(SolverError::ValidationFailed(format!(
+                "unknown GEOID '{gid}' at row {} in {label} (not in graph metadata)",
+                line_no + 1,
+            )));
+        };
+        let d1: usize = dist_raw.parse().map_err(|_| {
+            SolverError::ValidationFailed(format!(
+                "invalid district integer '{dist_raw}' at row {} in {label}",
+                line_no + 1,
+            ))
+        })?;
+        if d1 == 0 || d1 > seats {
+            return Err(SolverError::ValidationFailed(format!(
+                "district {d1} out of range 1..={seats} for GEOID {gid} in {label}",
+            )));
+        }
+        if assign[idx] != usize::MAX {
+            return Err(SolverError::ValidationFailed(format!(
+                "duplicate GEOID {gid} at row {} in {label}",
+                line_no + 1,
+            )));
+        }
+        filled += 1;
+        assign[idx] = d1 - 1;
     }
     if filled != geoids.len() {
         return Err(SolverError::ValidationFailed(format!(
-            "warm-start CSV {} covered {filled}/{} graph GEOIDs",
-            path.display(),
+            "warm-start CSV {label} covered {filled}/{} graph GEOIDs",
             geoids.len()
         )));
     }
@@ -215,12 +231,12 @@ pub fn load_dra_csv(path: impl AsRef<Path>, geoids: &[String], seats: usize) -> 
 }
 
 /// Extracts a whole-county cluster subgraph (for Shahmizad–Buchanan cluster decomposition),
-/// automatically attaching any adjacent offshore water VTDs (`l1 == -1`).
+/// BFS-attaching all reachable offshore water VTDs (`l1 < 0`).
 ///
 /// # Errors
 ///
-/// Returns [`SolverError::InvalidConfig`] if `sub_seats == 0` or the selected Level-1 IDs yield
-/// no VTDs, or propagates any subgraph construction error.
+/// Returns [`SolverError::InvalidConfig`] if `sub_seats == 0`, the selected Level-1 IDs yield
+/// no VTDs, or the cluster total population cannot legally support `sub_seats` districts.
 pub fn extract_l1_cluster(
     full_graph: &StateGraph,
     full_geoids: Option<&[String]>,
@@ -232,40 +248,52 @@ pub fn extract_l1_cluster(
             "sub_seats must be at least 1".to_string(),
         ));
     }
-    if let Some(geoids) = full_geoids {
-        if geoids.len() != full_graph.n {
-            return Err(SolverError::ValidationFailed(format!(
-                "GEOID count ({}) does not match graph VTD count ({})",
-                geoids.len(),
-                full_graph.n
-            )));
-        }
+    if let Some(geoids) = full_geoids
+        && geoids.len() != full_graph.n
+    {
+        return Err(SolverError::ValidationFailed(format!(
+            "GEOID count ({}) does not match graph VTD count ({})",
+            geoids.len(),
+            full_graph.n
+        )));
     }
 
-    let mut sub_vtds: Vec<usize> = Vec::new();
+    let mut sub_set: HashSet<usize> = HashSet::new();
+    let mut queue: VecDeque<usize> = VecDeque::new();
     for (v, &c) in full_graph.l1.iter().enumerate() {
         if c >= 0 && l1_ids.contains(&(c as usize)) {
-            sub_vtds.push(v);
+            sub_set.insert(v);
+            queue.push_back(v);
         }
     }
-    if sub_vtds.is_empty() {
+    if sub_set.is_empty() {
         return Err(SolverError::InvalidConfig(
             "selected --subset-l1 cluster contains zero VTDs".to_string(),
         ));
     }
 
-    let sub_set: HashSet<usize> = sub_vtds.iter().copied().collect();
-    for v in 0..full_graph.n {
-        if full_graph.l1[v] < 0 && full_graph.adj[v].iter().any(|e| sub_set.contains(&e.to)) {
-            sub_vtds.push(v);
+    // BFS through multi-hop offshore water chains (l1 < 0) touching the selected L1 cluster.
+    while let Some(u) = queue.pop_front() {
+        for e in &full_graph.adj[u] {
+            if full_graph.l1[e.to] < 0 && sub_set.insert(e.to) {
+                queue.push_back(e.to);
+            }
         }
     }
+
+    let mut sub_vtds: Vec<usize> = sub_set.into_iter().collect();
     sub_vtds.sort_unstable();
 
     let (mut sg, vmap) = full_graph.extract_subgraph(&sub_vtds, sub_seats, false)?;
     if sub_seats == 2 {
         let eff_lo = sg.lo_pop.max(sg.total_pop - sg.hi_pop);
         let eff_hi = sg.hi_pop.min(sg.total_pop - sg.lo_pop);
+        if eff_lo > eff_hi {
+            return Err(SolverError::InvalidConfig(format!(
+                "selected 2-seat cluster total_pop ({}) cannot satisfy [{}, {}] per district",
+                sg.total_pop, sg.lo_pop, sg.hi_pop
+            )));
+        }
         sg.lo_pop = eff_lo;
         sg.hi_pop = eff_hi;
     }
@@ -297,11 +325,17 @@ mod tests {
     }
 
     #[test]
-    fn format_dra_csv_uses_canonical_header_and_one_based_districts() -> Result<()> {
+    fn format_and_parse_dra_csv_reject_unknown_geoids() -> Result<()> {
         let geoids = vec!["440010001".to_string(), "440010002".to_string()];
         let csv = format_dra_csv(&geoids, &[0, 1])?;
         assert_eq!(csv, "GEOID20,District\n440010001,1\n440010002,2\n");
         assert!(format_dra_csv(&geoids, &[0]).is_err());
+
+        let parsed = parse_dra_csv_str(&csv, &geoids, 2, "mem")?;
+        assert_eq!(parsed, vec![0, 1]);
+
+        let with_unknown = "GEOID20,District\n440010001,1\n440010002,2\n999999999,1\n";
+        assert!(parse_dra_csv_str(with_unknown, &geoids, 2, "mem").is_err());
         Ok(())
     }
 }

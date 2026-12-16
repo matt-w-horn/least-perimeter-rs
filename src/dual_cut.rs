@@ -1,20 +1,20 @@
-//! Planar dual-graph constrained shortest-path A*, primal 2-way SA, and cut enumeration.
+//! Planar dual-graph constrained shortest-path A*, primal 2-way SA, and multilevel refinement.
 //!
 //! This module implements:
-//! - [`SubProblem`]: a self-contained 2-way graph partitioning problem with optional
-//!   contracted planar dual graph and Dinic zero-population polishing (Dinic, 1970).
+//! - [`SubProblem`]: a self-contained 2-way DRA geodesic graph partitioning problem supporting
+//!   multi-component external bridge requirements, contracted planar dual graphs, and
+//!   component-wise Dinic zero-population polishing (Dinic, 1970).
 //! - [`solve_primal_2way`]: multi-start directional BFS growth + simulated annealing
 //!   (Kirkpatrick, Gelatt & Vecchi, 1983) + deterministic 1-flip/2-swap local search.
-//! - [`solve_dual_astar`]: exact planar dual-graph constrained shortest-path A* search
-//!   (Hart, Nilsson & Raphael, 1968) using Discrete Green's Theorem spanning-tree flux.
-//! - [`enumerate_dual_cuts`]: zero-false-pruning enumeration of all balanced connected
-//!   cuts (both outer-to-outer paths and interior cycles) within a cut-length budget.
+//! - [`solve_dual_astar`]: complete donut-hole-aware planar dual-graph A* search
+//!   (Hart, Nilsson & Raphael, 1968) with Maximum-Weight Spanning Tree Discrete Green's flux,
+//!   1-edge/2-edge/3+-edge & outer-tangent cycle search, and sound walk-dominance certification.
 
 use crate::bitset::BitSet512;
 use crate::graph::StateGraph;
 use crate::heap::MinHeapEntry;
 use crate::maxflow::Dinic;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BinaryHeap, VecDeque};
 
 /// Specification for constructing a [`SubProblem`] from a [`StateGraph`] VTD grouping.
 #[derive(Clone, Debug)]
@@ -30,14 +30,14 @@ pub struct SubProblemSpec<'a> {
     pub hi_a: i64,
     /// Hard pins per supernode: `-1` = free, `0` = Side A, `1` = Side B.
     pub pinned: Vec<i8>,
-    /// Require Side A to remain DRA-adjacent to external Side A when any border exists.
+    /// Require Side A to stay DRA-connected to external Side A (`-2`).
     pub require_touch_a: bool,
-    /// Require Side B to remain DRA-adjacent to external Side B when any border exists.
+    /// Require Side B to stay DRA-connected to external Side B (`-3`).
     pub require_touch_b: bool,
 }
 
 /// Self-contained 2-way partitioning problem on `m` supernodes (`0..m`) with optional
-/// contracted planar dual graph for exact constrained shortest-path cuts.
+/// contracted planar dual graph for exact constrained shortest-path & donut-hole cuts.
 #[derive(Clone, Debug)]
 pub struct SubProblem {
     /// Number of supernodes.
@@ -60,9 +60,17 @@ pub struct SubProblem {
     pub touches_a: Vec<bool>,
     /// Whether each supernode is DRA-adjacent to external District B.
     pub touches_b: Vec<bool>,
-    /// Whether Side A must include at least one `touches_a` node.
+    /// Bitmask of external Side A components (`<= 64`) touched by each supernode (0 if single/none).
+    pub ext_a_mask: Vec<u64>,
+    /// Bitmask of external Side B components (`<= 64`) touched by each supernode (0 if single/none).
+    pub ext_b_mask: Vec<u64>,
+    /// Required bitmask of external Side A components that Side A must connect together.
+    pub req_ext_a_mask: u64,
+    /// Required bitmask of external Side B components that Side B must connect together.
+    pub req_ext_b_mask: u64,
+    /// Whether Side A must connect to external District A.
     pub require_touch_a: bool,
-    /// Whether Side B must include at least one `touches_b` node.
+    /// Whether Side B must connect to external District B.
     pub require_touch_b: bool,
     /// Hard pins: `-1` = free, `0` = must be Side A, `1` = must be Side B.
     pub pinned: Vec<i8>,
@@ -73,8 +81,10 @@ pub struct SubProblem {
     /// Number of contracted planar dual vertices (`0` if unavailable).
     pub n_dv: usize,
     /// Contracted planar dual edges `(dv1, dv2, lf, rf, w)` where `lf`/`rf` are in `0..m`
-    /// or `-1` (other exterior), `-2` (external A), `-3` (external B).
+    /// or `-1` (outer exterior), `-2` (external A), `-3` (external B), `< -3` (interior holes).
     pub dual_edges: Vec<(usize, usize, i32, i32, f64)>,
+    /// Whether the underlying planar dual has strictly interior holes (multiply connected).
+    pub has_interior_holes: bool,
 }
 
 /// Solution to a 2-way [`SubProblem`].
@@ -86,8 +96,20 @@ pub struct CutSolution {
     pub pop_a: i64,
     /// Exact cut cost in meters.
     pub cost: f64,
-    /// `true` if certified globally optimal by exhaustive Dual-A*.
+    /// `true` if certified globally optimal by exhaustive sound Dual-A*.
     pub proven_optimal: bool,
+}
+
+/// Complete return value of [`solve_dual_astar`], explicitly distinguishing an empty infeasible
+/// search from an incomplete or unsupported search so callers never silently swallow failures.
+#[derive(Clone, Debug)]
+pub struct DualAstarOutcome {
+    /// Best feasible solution found (or improved incumbent), if any.
+    pub best: Option<CutSolution>,
+    /// `true` iff Dual-A* exhaustively certified optimality across all outer paths AND donut cycles.
+    pub proven_exhaustive: bool,
+    /// Diagnostic reason when `proven_exhaustive` is `false` in certification mode.
+    pub unproven_reason: Option<&'static str>,
 }
 
 impl SubProblem {
@@ -131,11 +153,14 @@ impl SubProblem {
     }
 
     /// Strict primal feasibility check: pins, population bounds, DRA contiguity of both
-    /// sides, and external attachment to Side A / Side B when required.
+    /// sides, and full external-component connectivity to Side A / Side B when required.
     ///
     /// Returns `Some(pop_a)` if feasible, or `None` otherwise.
     #[must_use]
     pub fn is_feasible(&self, side: &[u8]) -> Option<i64> {
+        if side.len() != self.m {
+            return None;
+        }
         let mut pop_a = 0i64;
         let mut cnt_a = 0usize;
         let mut cnt_b = 0usize;
@@ -182,9 +207,8 @@ impl SubProblem {
         Some(pop_a)
     }
 
-    /// Checks whether all `expected` nodes on `target` side (`0` or `1`) are connected
-    /// (and connected to external attachments when required).
-    #[inline]
+    /// Checks whether all `expected` nodes on `target` side (`0` or `1`) form a valid connected
+    /// district together with any external components (`ext_a_mask` / `ext_b_mask`).
     #[must_use]
     pub fn is_side_connected(
         &self,
@@ -193,27 +217,48 @@ impl SubProblem {
         start: usize,
         expected: usize,
     ) -> bool {
-        if expected <= 1 {
-            return true;
+        if expected == 0 {
+            return false;
         }
+        let (req_touch, touches, ext_mask, req_ext_mask) = if target == 0 {
+            (
+                self.require_touch_a,
+                &self.touches_a,
+                &self.ext_a_mask,
+                self.req_ext_a_mask,
+            )
+        } else {
+            (
+                self.require_touch_b,
+                &self.touches_b,
+                &self.ext_b_mask,
+                self.req_ext_b_mask,
+            )
+        };
+
+        // Multi-component external bridge check: internal target nodes + external components
+        // must induce ONE single connected component covering all required external components.
+        if req_touch && req_ext_mask.count_ones() >= 2 && ext_mask.len() == self.m {
+            return self.is_side_connected_multicomp(
+                side,
+                target,
+                expected,
+                ext_mask,
+                req_ext_mask,
+            );
+        }
+
+        if expected == 1 {
+            return !req_touch || (start < self.m && touches[start]);
+        }
+
         let mut vis = vec![false; self.m];
         let mut stack = Vec::with_capacity(expected);
         let mut seen = 0usize;
 
-        if target == 0 && self.require_touch_a {
+        if req_touch {
             for u in 0..self.m {
-                if side[u] == 0 && self.touches_a[u] {
-                    vis[u] = true;
-                    seen += 1;
-                    stack.push(u);
-                }
-            }
-            if seen == 0 {
-                return false;
-            }
-        } else if target == 1 && self.require_touch_b {
-            for u in 0..self.m {
-                if side[u] == 1 && self.touches_b[u] {
+                if side[u] == target && touches[u] {
                     vis[u] = true;
                     seen += 1;
                     stack.push(u);
@@ -238,6 +283,48 @@ impl SubProblem {
             }
         }
         seen == expected
+    }
+
+    fn is_side_connected_multicomp(
+        &self,
+        side: &[u8],
+        target: u8,
+        expected: usize,
+        ext_mask: &[u64],
+        req_ext_mask: u64,
+    ) -> bool {
+        let mut vis = vec![false; self.m];
+        let mut stack = Vec::with_capacity(expected);
+        let seed_bit = req_ext_mask & req_ext_mask.wrapping_neg();
+        let mut reached_ext = seed_bit;
+        let mut expanded_ext = 0u64;
+        let mut seen = 0usize;
+
+        loop {
+            let pending = reached_ext & !expanded_ext;
+            if pending != 0 {
+                expanded_ext |= pending;
+                for u in 0..self.m {
+                    if side[u] == target && !vis[u] && (ext_mask[u] & pending) != 0 {
+                        vis[u] = true;
+                        seen += 1;
+                        stack.push(u);
+                    }
+                }
+            }
+            let Some(u) = stack.pop() else {
+                break;
+            };
+            reached_ext |= ext_mask[u] & req_ext_mask;
+            for &(v, _) in &self.adj[u] {
+                if side[v] == target && !vis[v] {
+                    vis[v] = true;
+                    seen += 1;
+                    stack.push(v);
+                }
+            }
+        }
+        seen == expected && reached_ext == req_ext_mask
     }
 
     /// Checks whether `target` side remains non-empty, externally attached (if required),
@@ -273,72 +360,135 @@ impl SubProblem {
             && self.is_side_connected(side, target, start, expected_cnt)
     }
 
-    /// Exact polynomial-time Dinic `s`-`t` min-cut polish over all unpinned zero-population nodes.
+    /// Exact component-wise polynomial-time Dinic `s`-`t` min-cut polish over unpinned
+    /// zero-population nodes.
     ///
-    /// Keeps all positive-population and pinned nodes fixed, then verifies full contiguity
-    /// before accepting the cut improvement.
-    pub fn polish_zero_pop(&self, side: &mut Vec<u8>) -> bool {
+    /// Solving each connected zero-population component independently ensures a single
+    /// bridge water VTD never discards valid geodesic perimeter savings on other components.
+    /// Returns `Some((pop_a, new_cost))` when cost strictly improves.
+    pub fn polish_zero_pop(&self, side: &mut [u8]) -> Option<(i64, f64)> {
         const SCALE: f64 = 1000.0; // millimeter resolution
-        let mut zero_free = Vec::new();
-        let mut z_idx = vec![usize::MAX; self.m];
+        let mut is_zero_free = vec![false; self.m];
+        let mut any_zero = false;
         for u in 0..self.m {
             if self.pop[u] == 0 && self.pinned[u] < 0 {
-                z_idx[u] = zero_free.len();
-                zero_free.push(u);
+                is_zero_free[u] = true;
+                any_zero = true;
             }
         }
-        if zero_free.is_empty() {
-            return false;
+        if !any_zero {
+            return None;
         }
 
-        let nz = zero_free.len();
-        let src = nz;
-        let snk = nz + 1;
-        let mut dinic = Dinic::new(nz + 2);
+        let mut vis = vec![false; self.m];
+        let mut cur_cost = self.eval_cost(side);
+        let mut cur_pa = None;
+        let mut improved_any = false;
+        let mut z_idx = vec![usize::MAX; self.m];
 
-        for (zi, &u) in zero_free.iter().enumerate() {
-            let mut cap_a = self.ext_w_a[u];
-            let mut cap_b = self.ext_w_b[u];
-            for &(v, w) in &self.adj[u] {
-                if z_idx[v] == usize::MAX {
-                    if side[v] == 0 {
-                        cap_a += w;
-                    } else {
-                        cap_b += w;
-                    }
-                } else if u < v {
-                    let wi = (w * SCALE).round() as i64;
-                    if wi > 0 {
-                        dinic.add_undirected_edge(zi, z_idx[v], wi);
+        for start in 0..self.m {
+            if !is_zero_free[start] || vis[start] {
+                continue;
+            }
+            let mut comp = Vec::new();
+            let mut q = VecDeque::new();
+            vis[start] = true;
+            q.push_back(start);
+            while let Some(u) = q.pop_front() {
+                z_idx[u] = comp.len();
+                comp.push(u);
+                for &(v, _) in &self.adj[u] {
+                    if is_zero_free[v] && !vis[v] {
+                        vis[v] = true;
+                        q.push_back(v);
                     }
                 }
             }
-            let ca = (cap_a * SCALE).round() as i64;
-            let cb = (cap_b * SCALE).round() as i64;
-            if ca > 0 {
-                dinic.add_directed_edge(src, zi, ca);
+
+            let nz = comp.len();
+            let src = nz;
+            let snk = nz + 1;
+            let mut dinic = Dinic::new(nz + 2);
+            for (zi, &u) in comp.iter().enumerate() {
+                let mut cap_a = self.ext_w_a[u];
+                let mut cap_b = self.ext_w_b[u];
+                for &(v, w) in &self.adj[u] {
+                    if z_idx[v] == usize::MAX {
+                        if side[v] == 0 {
+                            cap_a += w;
+                        } else {
+                            cap_b += w;
+                        }
+                    } else if u < v {
+                        let wi = if w > 0.0 {
+                            ((w * SCALE).round() as i64).max(1)
+                        } else {
+                            0
+                        };
+                        if wi > 0 {
+                            dinic.add_undirected_edge(zi, z_idx[v], wi);
+                        }
+                    }
+                }
+                let ca = if cap_a > 0.0 {
+                    ((cap_a * SCALE).round() as i64).max(1)
+                } else {
+                    0
+                };
+                let cb = if cap_b > 0.0 {
+                    ((cap_b * SCALE).round() as i64).max(1)
+                } else {
+                    0
+                };
+                if ca > 0 {
+                    dinic.add_directed_edge(src, zi, ca);
+                }
+                if cb > 0 {
+                    dinic.add_directed_edge(zi, snk, cb);
+                }
             }
-            if cb > 0 {
-                dinic.add_directed_edge(zi, snk, cb);
+
+            dinic.max_flow(src, snk);
+            let in_a = dinic.min_cut_source_side(src);
+
+            let mut changed = false;
+            let mut backup = Vec::with_capacity(nz);
+            for (zi, &u) in comp.iter().enumerate() {
+                let ns = u8::from(!in_a[zi]);
+                backup.push(side[u]);
+                if side[u] != ns {
+                    side[u] = ns;
+                    changed = true;
+                }
+            }
+            if changed {
+                if let Some(pa) = self.is_feasible(side) {
+                    let nc = self.eval_cost(side);
+                    if nc + 1e-6 < cur_cost {
+                        cur_cost = nc;
+                        cur_pa = Some(pa);
+                        improved_any = true;
+                    } else {
+                        for (&u, old_s) in comp.iter().zip(backup) {
+                            side[u] = old_s;
+                        }
+                    }
+                } else {
+                    for (&u, old_s) in comp.iter().zip(backup) {
+                        side[u] = old_s;
+                    }
+                }
+            }
+            for &u in &comp {
+                z_idx[u] = usize::MAX;
             }
         }
 
-        dinic.max_flow(src, snk);
-        let in_a = dinic.min_cut_source_side(src);
-
-        let old_cost = self.eval_cost(side);
-        let mut cand = side.clone();
-        for (zi, &u) in zero_free.iter().enumerate() {
-            cand[u] = u8::from(!in_a[zi]);
+        if improved_any {
+            cur_pa.map(|pa| (pa, cur_cost))
+        } else {
+            None
         }
-        if self.is_feasible(&cand).is_some() {
-            let new_cost = self.eval_cost(&cand);
-            if new_cost + 1e-6 < old_cost {
-                *side = cand;
-                return true;
-            }
-        }
-        false
     }
 
     #[inline]
@@ -409,6 +559,7 @@ fn collect_primal_seed_starts(prob: &SubProblem) -> Vec<usize> {
     ta_nodes.sort_by(|&a, &b| prob.ext_w_a[b].total_cmp(&prob.ext_w_a[a]));
     seed_starts.extend(ta_nodes.into_iter().take(12));
 
+    let cos_lat = mean_cos_lat(&prob.cy);
     for k in 0..16 {
         let ang = f64::from(k) * std::f64::consts::PI / 8.0;
         let (dx, dy) = (ang.cos(), ang.sin());
@@ -418,7 +569,7 @@ fn collect_primal_seed_starts(prob: &SubProblem) -> Vec<usize> {
             if prob.pinned[u] == 1 || (prob.require_touch_a && !prob.touches_a[u]) {
                 continue;
             }
-            let p = prob.cx[u] * dx + prob.cy[u] * dy;
+            let p = prob.cx[u] * cos_lat * dx + prob.cy[u] * dy;
             if p > best_proj {
                 best_proj = p;
                 best_u = u;
@@ -439,6 +590,18 @@ fn collect_primal_seed_starts(prob: &SubProblem) -> Vec<usize> {
     seed_starts
 }
 
+fn mean_cos_lat(cy: &[f64]) -> f64 {
+    if cy.is_empty() {
+        return 1.0;
+    }
+    let mean_y: f64 = cy.iter().copied().sum::<f64>() / (cy.len() as f64);
+    if mean_y.abs() <= 90.0 {
+        mean_y.to_radians().cos().abs().max(0.2)
+    } else {
+        1.0
+    }
+}
+
 fn grow_initial_side_a(
     prob: &SubProblem,
     start: usize,
@@ -449,6 +612,23 @@ fn grow_initial_side_a(
     let m = prob.m;
     let ang = rng.next_f64() * std::f64::consts::TAU;
     let (dir_x, dir_y) = (ang.cos(), ang.sin());
+    let cos_lat = mean_cos_lat(&prob.cy);
+    let avg_e = average_edge_weight(prob);
+    let span = {
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for u in 0..m {
+            let x = prob.cx[u] * cos_lat;
+            let y = prob.cy[u];
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        (max_x - min_x).hypot(max_y - min_y).max(1e-6)
+    };
 
     let mut side = vec![1u8; m];
     let mut pop_a = 0i64;
@@ -481,6 +661,7 @@ fn grow_initial_side_a(
     }
 
     let mut cnt_b = count_side(&side, 1);
+    let mut skipped: Vec<usize> = Vec::new();
     while pop_a < target_mid && !frontier.is_empty() {
         let mut best_fi = usize::MAX;
         let mut best_score = f64::NEG_INFINITY;
@@ -492,9 +673,9 @@ fn grow_initial_side_a(
             for &(v, w) in &prob.adj[u] {
                 gain += if side[v] == 0 { w } else { -w };
             }
-            let noise = (rng.next_f64() - 0.5) * 4000.0;
+            let noise = (rng.next_f64() - 0.5) * avg_e * 2.0;
             let dir_bonus = if use_dir {
-                (prob.cx[u] * dir_x + prob.cy[u] * dir_y) * 50_000.0
+                ((prob.cx[u] * cos_lat * dir_x + prob.cy[u] * dir_y) / span) * avg_e * 6.0
             } else {
                 0.0
             };
@@ -508,13 +689,22 @@ fn grow_initial_side_a(
             break;
         }
         let u = frontier.swap_remove(best_fi);
+        in_frontier[u] = false;
         side[u] = 0;
         if cnt_b <= 1 || !prob.check_side_valid(&side, 1, cnt_b - 1) {
             side[u] = 1;
+            skipped.push(u);
             continue;
         }
         cnt_b -= 1;
         pop_a += prob.pop[u];
+        // Re-admit previously blocked articulation candidates once the frontier advances.
+        while let Some(su) = skipped.pop() {
+            if side[su] == 1 && !in_frontier[su] && prob.pinned[su] != 1 {
+                in_frontier[su] = true;
+                frontier.push(su);
+            }
+        }
         push_neighbors(u, &side, &mut in_frontier, &mut frontier);
     }
 
@@ -553,7 +743,13 @@ fn update_best_if_feasible(prob: &SubProblem, side: &[u8], best: &mut Option<Cut
 
 #[inline]
 fn is_boundary_node(prob: &SubProblem, side: &[u8], u: usize) -> bool {
-    prob.pinned[u] < 0 && prob.adj[u].iter().any(|&(v, _)| side[v] != side[u])
+    if prob.pinned[u] >= 0 {
+        return false;
+    }
+    let su = side[u];
+    prob.adj[u].iter().any(|&(v, _)| side[v] != su)
+        || (su == 1 && prob.require_touch_a && prob.touches_a[u])
+        || (su == 0 && prob.require_touch_b && prob.touches_b[u])
 }
 
 #[inline]
@@ -578,10 +774,6 @@ fn sync_boundary_node(
     }
 }
 
-/// Exact sufficient O(deg^2) local contiguity certificate:
-/// if all `old_s`-neighbors of `u` form a single connected component within `u`'s 1-hop
-/// neighborhood (and `u` is not needed to satisfy external touch constraints), then removing `u`
-/// from `old_s` cannot disconnect `old_s`. Returns `false` conservatively when uncertain.
 #[inline]
 fn local_removal_keeps_connected(prob: &SubProblem, side: &[u8], u: usize, old_s: u8) -> bool {
     if (old_s == 0 && prob.require_touch_a && prob.touches_a[u])
@@ -641,6 +833,8 @@ fn run_primal_sa_pass(
     let pen_per_person = (avg_edge / 200.0).max(5.0);
     let t_start = avg_edge * 2.5 * temp_scale;
     let t_end = avg_edge * 0.002;
+    let alpha = (t_end / t_start).powf(1.0 / (iters.max(1) as f64));
+    let mut temp = t_start;
 
     let mut bnd = Vec::with_capacity(m);
     let mut bnd_pos = vec![usize::MAX; m];
@@ -652,19 +846,20 @@ fn run_primal_sa_pass(
     }
     let mut cnt_a = count_side(side, 0);
     let mut cnt_b = m - cnt_a;
+    let inv_iters = 1.0 / (iters.max(1) as f64);
 
     for iter in 0..iters {
         if bnd.is_empty() {
             break;
         }
-        let frac = (iter as f64) / (iters.max(1) as f64);
-        let temp = t_start * (t_end / t_start).powf(frac);
+        let frac = (iter as f64) * inv_iters;
         let pen = pen_per_person * (0.2 + 8.0 * frac * frac);
 
         let u = bnd[rng.next_usize(bnd.len())];
         let old_s = side[u];
         let new_s = 1 - old_s;
         if (old_s == 0 && cnt_a <= 1) || (old_s == 1 && cnt_b <= 1) {
+            temp *= alpha;
             continue;
         }
 
@@ -678,17 +873,25 @@ fn run_primal_sa_pass(
         let d_obj = d_cost + pen * ((new_viol - cur_viol) as f64);
 
         if d_obj > 0.0 && rng.next_f64() >= (-d_obj / temp).exp() {
+            temp *= alpha;
             continue;
         }
 
         let fast_ok = local_removal_keeps_connected(prob, side, u, old_s);
+        let touches_new_side = prob.adj[u].iter().any(|&(v, _)| side[v] == new_s);
         side[u] = new_s;
-        if !fast_ok {
-            let new_cnt_old = if old_s == 0 { cnt_a - 1 } else { cnt_b - 1 };
-            if !prob.check_side_valid(side, old_s, new_cnt_old) {
-                side[u] = old_s;
-                continue;
-            }
+        let new_cnt_old = if old_s == 0 { cnt_a - 1 } else { cnt_b - 1 };
+        let new_cnt_new = if new_s == 0 { cnt_a + 1 } else { cnt_b + 1 };
+        let ok_old = fast_ok || prob.check_side_valid(side, old_s, new_cnt_old);
+        let ok_new = ok_old
+            && ((touches_new_side
+                && ((new_s == 0 && prob.req_ext_a_mask.count_ones() <= 1)
+                    || (new_s == 1 && prob.req_ext_b_mask.count_ones() <= 1)))
+                || prob.check_side_valid(side, new_s, new_cnt_new));
+        if !ok_new {
+            side[u] = old_s;
+            temp *= alpha;
+            continue;
         }
 
         *pop_a = new_pop_a;
@@ -707,9 +910,13 @@ fn run_primal_sa_pass(
             sync_boundary_node(prob, side, v, &mut bnd, &mut bnd_pos);
         }
 
-        if cur_viol == 0 && best.as_ref().is_none_or(|b| cur_cost + 1e-6 < b.cost) {
+        if iter & 1023 == 1023 {
+            cur_cost = prob.eval_cost(side);
+        }
+        if cur_viol == 0 && best.as_ref().is_none_or(|b| cur_cost + 1e-4 < b.cost) {
             update_best_if_feasible(prob, side, best);
         }
+        temp *= alpha;
     }
 }
 
@@ -734,13 +941,10 @@ fn repair_primal_feasibility(
         }
         let mut best_flip: Option<(i64, f64, usize)> = None;
         for u in 0..m {
-            if prob.pinned[u] >= 0 {
+            if !is_boundary_node(prob, side, u) {
                 continue;
             }
             let su = side[u];
-            if !prob.adj[u].iter().any(|&(v, _)| side[v] != su) {
-                continue;
-            }
             let new_pa = if su == 0 {
                 *pop_a - prob.pop[u]
             } else {
@@ -753,8 +957,10 @@ fn repair_primal_feasibility(
             let dc = prob.flip_cost_delta(side, u);
             if best_flip.is_none_or(|bf| nv < bf.0 || (nv == bf.0 && dc < bf.1)) {
                 let new_cnt_old = if su == 0 { cnt_a - 1 } else { cnt_b - 1 };
+                let new_cnt_new = if su == 0 { cnt_b + 1 } else { cnt_a + 1 };
                 side[u] = 1 - su;
-                let ok = prob.check_side_valid(side, su, new_cnt_old);
+                let ok = prob.check_side_valid(side, su, new_cnt_old)
+                    && prob.check_side_valid(side, 1 - su, new_cnt_new);
                 side[u] = su;
                 if ok {
                     best_flip = Some((nv, dc, u));
@@ -786,7 +992,7 @@ fn repair_primal_feasibility(
         let mut ba = Vec::new();
         let mut bb = Vec::new();
         for u in 0..m {
-            if prob.pinned[u] < 0 && prob.adj[u].iter().any(|&(v, _)| side[v] != side[u]) {
+            if is_boundary_node(prob, side, u) {
                 if side[u] == 0 {
                     ba.push(u);
                 } else {
@@ -817,11 +1023,7 @@ fn repair_primal_feasibility(
     }
 }
 
-/// Multi-start primal 2-way solver with optional warm-start seam annealing:
-/// 1. Optional warm-start restarts starting directly from `init_side` at varied temperatures.
-/// 2. Directional geometric sweep and BFS-growth seeds from external borders.
-/// 3. O(1)-boundary simulated annealing with local-cutpoint contiguity fast path and repair.
-/// 4. Deterministic 1-flip, 2-swap, and Dinic zero-population min-cut polish.
+/// Multi-start primal 2-way solver with optional warm-start seam annealing.
 #[must_use]
 pub fn solve_primal_2way_with_init(
     prob: &SubProblem,
@@ -837,7 +1039,6 @@ pub fn solve_primal_2way_with_init(
     let mut rng = Rng::new(seed);
     let mut best: Option<CutSolution> = None;
     let seed_starts = collect_primal_seed_starts(prob);
-
     let target_mid = i64::midpoint(prob.lo_a, prob.hi_a);
     let total_restarts = restarts.max(1);
 
@@ -899,10 +1100,7 @@ pub fn solve_primal_2way_with_init(
     best
 }
 
-/// Multi-start primal 2-way solver:
-/// 1. Directional geometric sweep and BFS-growth seeds from external borders.
-/// 2. Boundary-flip simulated annealing with exact contiguity checks and feasibility repair.
-/// 3. Deterministic 1-flip, 2-swap, and Dinic zero-population min-cut polish.
+/// Multi-start primal 2-way solver from scratch.
 #[must_use]
 pub fn solve_primal_2way(
     prob: &SubProblem,
@@ -988,23 +1186,17 @@ fn try_greedy_2swaps(prob: &SubProblem, sol: &mut CutSolution, bnd: &[usize]) ->
     false
 }
 
-/// Deterministic 1-flip, 2-swap, and Dinic zero-population min-cut polish on a feasible 2-way cut.
+/// Deterministic 1-flip, 2-swap, and component-wise Dinic zero-population polish.
 pub fn greedy_polish_2way(prob: &SubProblem, sol: &mut CutSolution) {
     loop {
-        if prob.polish_zero_pop(&mut sol.side) {
-            if let Some(pa) = prob.is_feasible(&sol.side) {
-                sol.pop_a = pa;
-                sol.cost = prob.eval_cost(&sol.side);
-                continue;
-            }
+        if let Some((pa, nc)) = prob.polish_zero_pop(&mut sol.side) {
+            sol.pop_a = pa;
+            sol.cost = nc;
+            continue;
         }
-
         let bnd: Vec<usize> = (0..prob.m)
-            .filter(|&u| {
-                prob.pinned[u] < 0 && prob.adj[u].iter().any(|&(v, _)| sol.side[v] != sol.side[u])
-            })
+            .filter(|&u| is_boundary_node(prob, &sol.side, u))
             .collect();
-
         if try_greedy_1flips(prob, sol, &bnd) || try_greedy_2swaps(prob, sol, &bnd) {
             continue;
         }
@@ -1014,31 +1206,178 @@ pub fn greedy_polish_2way(prob: &SubProblem, sol: &mut CutSolution) {
 
 #[derive(Clone, Copy)]
 struct DualAdjEdge {
-    to: usize,
+    to: u32,
     w: f64,
     flux: i64,
-    eid: usize,
+    eid: u32,
 }
 
 #[derive(Clone, Copy)]
 struct AStarPayload {
     g_score: f64,
-    dv: usize,
+    dv: u32,
     flux_sum: i64,
-    path_idx: usize,
+    path_idx: u32,
+    last_eid: u32,
 }
 
+/// Compact 12-byte arena node (down from 88 bytes in v1.1.0), preventing multi-GB OOM on deep proofs.
+#[derive(Clone, Copy)]
 struct ArenaNode {
-    parent: usize,
-    dv: usize,
-    eid: usize,
-    vis_mask: BitSet512,
+    parent: u32,
+    dv: u32,
+    eid: u32,
 }
 
-/// Generation-stamped open-addressed hash table mapping `(dv, flux_sum) -> best_g`.
-///
-/// Uses `SplitMix64` mixing constants (Steele, Lea & Flood, 2014) and O(1) generation-bump
-/// clearing to avoid per-source `memset` overhead during multi-source Dual-A*.
+/// Specialized compact visited-vertex bitmask store (12B/node when unused, up to 76B for `<= 512`).
+enum VisStore {
+    None,
+    U64(Vec<u64>),
+    U128(Vec<u128>),
+    B256(Vec<[u64; 4]>),
+    B512(Vec<BitSet512>),
+}
+
+impl VisStore {
+    fn for_n_dv(n_dv: usize, track_simple: bool) -> Self {
+        if !track_simple || n_dv > BitSet512::CAPACITY {
+            Self::None
+        } else if n_dv <= 64 {
+            Self::U64(Vec::with_capacity(65_536))
+        } else if n_dv <= 128 {
+            Self::U128(Vec::with_capacity(65_536))
+        } else if n_dv <= 256 {
+            Self::B256(Vec::with_capacity(65_536))
+        } else {
+            Self::B512(Vec::with_capacity(65_536))
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::None => {}
+            Self::U64(v) => v.clear(),
+            Self::U128(v) => v.clear(),
+            Self::B256(v) => v.clear(),
+            Self::B512(v) => v.clear(),
+        }
+    }
+
+    fn push_root(&mut self, root_dv: usize) {
+        match self {
+            Self::None => {}
+            Self::U64(v) => v.push(1u64 << root_dv),
+            Self::U128(v) => v.push(1u128 << root_dv),
+            Self::B256(v) => {
+                let mut m = [0u64; 4];
+                m[root_dv >> 6] |= 1u64 << (root_dv & 63);
+                v.push(m);
+            }
+            Self::B512(v) => {
+                let mut m = BitSet512::empty();
+                m.set(root_dv);
+                v.push(m);
+            }
+        }
+    }
+
+    #[inline]
+    fn contains(&self, idx: usize, dv: usize) -> bool {
+        match self {
+            Self::None => false,
+            Self::U64(v) => ((v[idx] >> dv) & 1) != 0,
+            Self::U128(v) => ((v[idx] >> dv) & 1) != 0,
+            Self::B256(v) => ((v[idx][dv >> 6] >> (dv & 63)) & 1) != 0,
+            Self::B512(v) => v[idx].get(dv),
+        }
+    }
+
+    #[inline]
+    fn push_with(&mut self, parent_idx: usize, new_dv: usize) {
+        match self {
+            Self::None => {}
+            Self::U64(v) => {
+                let m = v[parent_idx] | (1u64 << new_dv);
+                v.push(m);
+            }
+            Self::U128(v) => {
+                let m = v[parent_idx] | (1u128 << new_dv);
+                v.push(m);
+            }
+            Self::B256(v) => {
+                let mut m = v[parent_idx];
+                m[new_dv >> 6] |= 1u64 << (new_dv & 63);
+                v.push(m);
+            }
+            Self::B512(v) => {
+                let mut m = v[parent_idx];
+                m.set(new_dv);
+                v.push(m);
+            }
+        }
+    }
+
+    /// Returns `true` iff visited-vertex set `sub_idx` is a subset of `sup_idx`
+    /// (returns `false` conservatively when `Self::None`).
+    #[inline]
+    fn is_subset_of(&self, sub_idx: usize, sup_idx: usize) -> bool {
+        match self {
+            Self::None => false,
+            Self::U64(v) => (v[sub_idx] & !v[sup_idx]) == 0,
+            Self::U128(v) => (v[sub_idx] & !v[sup_idx]) == 0,
+            Self::B256(v) => {
+                let a = &v[sub_idx];
+                let b = &v[sup_idx];
+                ((a[0] & !b[0]) | (a[1] & !b[1]) | (a[2] & !b[2]) | (a[3] & !b[3])) == 0
+            }
+            Self::B512(v) => {
+                let a = &v[sub_idx].0;
+                let b = &v[sup_idx].0;
+                ((a[0] & !b[0])
+                    | (a[1] & !b[1])
+                    | (a[2] & !b[2])
+                    | (a[3] & !b[3])
+                    | (a[4] & !b[4])
+                    | (a[5] & !b[5])
+                    | (a[6] & !b[6])
+                    | (a[7] & !b[7]))
+                    == 0
+            }
+        }
+    }
+
+    /// Returns `true` iff visited-vertex set `sub_idx` is a subset of `sup_idx ∪ {extra_dv}`.
+    #[inline]
+    fn is_subset_of_with_bit(&self, sub_idx: usize, sup_idx: usize, extra_dv: usize) -> bool {
+        match self {
+            Self::None => false,
+            Self::U64(v) => (v[sub_idx] & !(v[sup_idx] | (1u64 << extra_dv))) == 0,
+            Self::U128(v) => (v[sub_idx] & !(v[sup_idx] | (1u128 << extra_dv))) == 0,
+            Self::B256(v) => {
+                let a = &v[sub_idx];
+                let mut b = v[sup_idx];
+                b[extra_dv >> 6] |= 1u64 << (extra_dv & 63);
+                ((a[0] & !b[0]) | (a[1] & !b[1]) | (a[2] & !b[2]) | (a[3] & !b[3])) == 0
+            }
+            Self::B512(v) => {
+                let a = &v[sub_idx].0;
+                let mut b = v[sup_idx].0;
+                b[extra_dv >> 6] |= 1u64 << (extra_dv & 63);
+                ((a[0] & !b[0])
+                    | (a[1] & !b[1])
+                    | (a[2] & !b[2])
+                    | (a[3] & !b[3])
+                    | (a[4] & !b[4])
+                    | (a[5] & !b[5])
+                    | (a[6] & !b[6])
+                    | (a[7] & !b[7]))
+                    == 0
+            }
+        }
+    }
+}
+
+/// Generation-stamped open-addressed hash table mapping `(dv, flux_sum) -> best_g` (heuristic mode).
 struct FastFluxTable {
     keys_dv: Vec<u32>,
     keys_flux: Vec<i64>,
@@ -1109,20 +1448,6 @@ impl FastFluxTable {
     }
 
     #[inline]
-    fn is_dominated(&self, dv: usize, flux: i64, g_score: f64) -> bool {
-        let dv32 = dv as u32;
-        let mut slot = Self::hash(dv32, flux) & self.mask;
-        let cg = self.cur_gen;
-        while self.gens[slot] == cg {
-            if self.keys_dv[slot] == dv32 && self.keys_flux[slot] == flux {
-                return g_score >= self.vals[slot] - 1e-9;
-            }
-            slot = (slot + 1) & self.mask;
-        }
-        false
-    }
-
-    #[inline]
     fn check_and_insert(&mut self, dv: usize, flux: i64, g_score: f64) -> bool {
         if self.len * 10 >= (self.mask + 1) * 6 {
             self.grow();
@@ -1149,25 +1474,201 @@ impl FastFluxTable {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ExactDomEntry {
+    g: f64,
+    arena_idx: u32,
+    next: u32,
+}
+
+/// Sound simple-path Pareto-subset dominance table mapping `(dv, flux_sum)` to a flat linked list
+/// of popped `(g_score, arena_idx)` labels. A new simple path `(g, V)` is pruned iff some popped
+/// entry `(g_prev, V_prev)` satisfies `g_prev <= g + 1e-9` AND `V_prev ⊆ V`.
+struct ExactSimpleDomTable {
+    keys_dv: Vec<u32>,
+    keys_flux: Vec<i64>,
+    heads: Vec<u32>,
+    gens: Vec<u32>,
+    entries: Vec<ExactDomEntry>,
+    mask: usize,
+    cur_gen: u32,
+    len: usize,
+}
+
+impl ExactSimpleDomTable {
+    fn new(cap_pow2: usize) -> Self {
+        let cap = cap_pow2.next_power_of_two().max(1024);
+        Self {
+            keys_dv: vec![0; cap],
+            keys_flux: vec![0; cap],
+            heads: vec![u32::MAX; cap],
+            gens: vec![0; cap],
+            entries: Vec::with_capacity(cap),
+            mask: cap - 1,
+            cur_gen: 1,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.cur_gen = self.cur_gen.wrapping_add(1);
+        if self.cur_gen == 0 {
+            self.gens.fill(0);
+            self.cur_gen = 1;
+        }
+        self.entries.clear();
+        self.len = 0;
+    }
+
+    fn grow(&mut self) {
+        let new_cap = (self.mask + 1) * 2;
+        let new_mask = new_cap - 1;
+        let mut n_dv = vec![0u32; new_cap];
+        let mut n_fl = vec![0i64; new_cap];
+        let mut n_head = vec![u32::MAX; new_cap];
+        let mut n_gen = vec![0u32; new_cap];
+        let g = self.cur_gen;
+        for i in 0..=self.mask {
+            if self.gens[i] == g {
+                let mut slot = FastFluxTable::hash(self.keys_dv[i], self.keys_flux[i]) & new_mask;
+                while n_gen[slot] == g {
+                    slot = (slot + 1) & new_mask;
+                }
+                n_dv[slot] = self.keys_dv[i];
+                n_fl[slot] = self.keys_flux[i];
+                n_head[slot] = self.heads[i];
+                n_gen[slot] = g;
+            }
+        }
+        self.keys_dv = n_dv;
+        self.keys_flux = n_fl;
+        self.heads = n_head;
+        self.gens = n_gen;
+        self.mask = new_mask;
+    }
+
+    #[inline]
+    fn is_dominated_child(
+        &self,
+        dv: usize,
+        flux: i64,
+        g_score: f64,
+        parent_idx: usize,
+        vis: &VisStore,
+    ) -> bool {
+        let dv32 = dv as u32;
+        let mut slot = FastFluxTable::hash(dv32, flux) & self.mask;
+        let cg = self.cur_gen;
+        while self.gens[slot] == cg {
+            if self.keys_dv[slot] == dv32 && self.keys_flux[slot] == flux {
+                let mut cur = self.heads[slot];
+                while cur != u32::MAX {
+                    let ent = self.entries[cur as usize];
+                    if ent.g <= g_score + 1e-9
+                        && vis.is_subset_of_with_bit(ent.arena_idx as usize, parent_idx, dv)
+                    {
+                        return true;
+                    }
+                    cur = ent.next;
+                }
+                return false;
+            }
+            slot = (slot + 1) & self.mask;
+        }
+        false
+    }
+
+    #[inline]
+    fn check_and_insert(
+        &mut self,
+        dv: usize,
+        flux: i64,
+        g_score: f64,
+        arena_idx: u32,
+        vis: &VisStore,
+    ) -> bool {
+        if self.len * 10 >= (self.mask + 1) * 6 {
+            self.grow();
+        }
+        let dv32 = dv as u32;
+        let mut slot = FastFluxTable::hash(dv32, flux) & self.mask;
+        let cg = self.cur_gen;
+        while self.gens[slot] == cg {
+            if self.keys_dv[slot] == dv32 && self.keys_flux[slot] == flux {
+                let mut cur = self.heads[slot];
+                let mut count = 0usize;
+                while cur != u32::MAX {
+                    let ent = self.entries[cur as usize];
+                    if ent.g <= g_score + 1e-9
+                        && vis.is_subset_of(ent.arena_idx as usize, arena_idx as usize)
+                    {
+                        return false;
+                    }
+                    cur = ent.next;
+                    count += 1;
+                }
+                if count < 16 && self.entries.len() < u32::MAX as usize {
+                    let idx = self.entries.len() as u32;
+                    let old_head = self.heads[slot];
+                    self.entries.push(ExactDomEntry {
+                        g: g_score,
+                        arena_idx,
+                        next: old_head,
+                    });
+                    self.heads[slot] = idx;
+                }
+                return true;
+            }
+            slot = (slot + 1) & self.mask;
+        }
+        if self.entries.len() < u32::MAX as usize {
+            let idx = self.entries.len() as u32;
+            self.entries.push(ExactDomEntry {
+                g: g_score,
+                arena_idx,
+                next: u32::MAX,
+            });
+            self.keys_dv[slot] = dv32;
+            self.keys_flux[slot] = flux;
+            self.heads[slot] = idx;
+            self.gens[slot] = cg;
+            self.len += 1;
+        }
+        true
+    }
+}
+
 struct DualFluxGraph {
     tree_adj: Vec<Vec<(usize, usize)>>,
     dadj: Vec<Vec<DualAdjEdge>>,
+    de_flux: Vec<i64>,
     is_outer_dv: Vec<bool>,
+    is_outer_face: Vec<bool>,
     outer_dvs: Vec<usize>,
-    outer_edges_per_dv: Vec<Vec<(usize, usize, i32, f64)>>,
+    outer_edges_per_dv: Vec<Vec<(usize, i32)>>,
+    forced_eids: Vec<usize>,
     has_ext_a_arc: bool,
     has_ext_b_arc: bool,
+    has_non_dual_bridge: bool,
 }
 
+/// Builds a Maximum-Weight Spanning Tree on the primal face graph for Discrete Green's flux:
+/// putting heavy shared borders into `T` keeps cheap dual edges that A* explores at `flux == 0`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Single-pass Prim MWST + Green's flux + outer-arc and pin-edge construction shares local buffers"
+)]
 fn build_dual_flux_graph(prob: &SubProblem, root: usize) -> Option<DualFluxGraph> {
     let m = prob.m;
     let mut tree_adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); m];
     let mut is_outer_dv = vec![false; prob.n_dv];
-    let mut outer_edges_per_dv: Vec<Vec<(usize, usize, i32, f64)>> = vec![Vec::new(); prob.n_dv];
+    let mut is_outer_face = vec![false; m];
+    let mut outer_edges_per_dv: Vec<Vec<(usize, i32)>> = vec![Vec::new(); prob.n_dv];
     let mut has_ext_a_arc = false;
     let mut has_ext_b_arc = false;
 
-    for (eid, &(dv1, dv2, lf, rf, w)) in prob.dual_edges.iter().enumerate() {
+    for (eid, &(dv1, dv2, lf, rf, _w)) in prob.dual_edges.iter().enumerate() {
         if lf >= 0 && rf >= 0 {
             let u = lf as usize;
             let v = rf as usize;
@@ -1177,10 +1678,12 @@ fn build_dual_flux_graph(prob: &SubProblem, root: usize) -> Option<DualFluxGraph
             }
         } else if (lf >= 0) ^ (rf >= 0) {
             let ext_face = if lf < 0 { lf } else { rf };
+            let in_face = if lf >= 0 { lf as usize } else { rf as usize };
             is_outer_dv[dv1] = true;
             is_outer_dv[dv2] = true;
-            outer_edges_per_dv[dv1].push((dv2, eid, ext_face, w));
-            outer_edges_per_dv[dv2].push((dv1, eid, ext_face, w));
+            is_outer_face[in_face] = true;
+            outer_edges_per_dv[dv1].push((dv2, ext_face));
+            outer_edges_per_dv[dv2].push((dv1, ext_face));
             if ext_face == -2 {
                 has_ext_a_arc = true;
             }
@@ -1190,19 +1693,52 @@ fn build_dual_flux_graph(prob: &SubProblem, root: usize) -> Option<DualFluxGraph
         }
     }
 
+    // Check if any primal DRA edge lacks a dual edge (e.g., ferry/water bridge or point-touch).
+    let mut has_non_dual_bridge = false;
+    'bridge: for u in 0..m {
+        for &(v, _) in &prob.adj[u] {
+            if u < v && !tree_adj[u].iter().any(|&(nb, _)| nb == v) {
+                has_non_dual_bridge = true;
+                break 'bridge;
+            }
+        }
+    }
+
+    // Prim Maximum-Weight Spanning Tree rooted at `root` over primal faces.
+    let mut in_tree = vec![false; m];
     let mut parent = vec![usize::MAX; m];
     let mut parent_de = vec![usize::MAX; m];
     let mut order = Vec::with_capacity(m);
-    let mut q = VecDeque::new();
+    let mut pq: BinaryHeap<MinHeapEntry<(usize, usize, usize)>> = BinaryHeap::new();
+    in_tree[root] = true;
     parent[root] = root;
-    q.push_back(root);
-    while let Some(u) = q.pop_front() {
-        order.push(u);
-        for &(v, eid) in &tree_adj[u] {
-            if parent[v] == usize::MAX {
-                parent[v] = u;
-                parent_de[v] = eid;
-                q.push_back(v);
+    order.push(root);
+    for &(v, eid) in &tree_adj[root] {
+        pq.push(MinHeapEntry::with_tie_breaker(
+            -prob.dual_edges[eid].4,
+            eid,
+            (root, v, eid),
+        ));
+    }
+    while let Some(MinHeapEntry {
+        payload: (u, v, eid),
+        ..
+    }) = pq.pop()
+    {
+        if in_tree[v] {
+            continue;
+        }
+        in_tree[v] = true;
+        parent[v] = u;
+        parent_de[v] = eid;
+        order.push(v);
+        for &(nb, neid) in &tree_adj[v] {
+            if !in_tree[nb] {
+                pq.push(MinHeapEntry::with_tie_breaker(
+                    -prob.dual_edges[neid].4,
+                    neid,
+                    (v, nb, neid),
+                ));
             }
         }
     }
@@ -1232,39 +1768,53 @@ fn build_dual_flux_graph(prob: &SubProblem, root: usize) -> Option<DualFluxGraph
     }
 
     let mut dadj: Vec<Vec<DualAdjEdge>> = vec![Vec::new(); prob.n_dv];
+    let mut forced_eids: Vec<usize> = Vec::new();
     for (eid, &(dv1, dv2, lf, rf, w)) in prob.dual_edges.iter().enumerate() {
         if lf >= 0 && rf >= 0 && lf != rf {
+            let pl = prob.pinned[lf as usize];
+            let pr = prob.pinned[rf as usize];
+            // A dual edge separating two identically pinned faces can never lie on a feasible cut.
+            if pl >= 0 && pl == pr {
+                continue;
+            }
+            if pl >= 0 && pr >= 0 && pl != pr {
+                forced_eids.push(eid);
+            }
             let fl = de_flux[eid];
+            let eid32 = eid as u32;
             dadj[dv1].push(DualAdjEdge {
-                to: dv2,
+                to: dv2 as u32,
                 w,
                 flux: fl,
-                eid,
+                eid: eid32,
             });
-            dadj[dv2].push(DualAdjEdge {
-                to: dv1,
-                w,
-                flux: -fl,
-                eid,
-            });
+            if dv1 != dv2 {
+                dadj[dv2].push(DualAdjEdge {
+                    to: dv1 as u32,
+                    w,
+                    flux: -fl,
+                    eid: eid32,
+                });
+            }
         }
     }
 
     let outer_dvs: Vec<usize> = (0..prob.n_dv)
         .filter(|&dv| is_outer_dv[dv] && !dadj[dv].is_empty())
         .collect();
-    if outer_dvs.len() < 2 {
-        return None;
-    }
 
     Some(DualFluxGraph {
         tree_adj,
         dadj,
+        de_flux,
         is_outer_dv,
+        is_outer_face,
         outer_dvs,
         outer_edges_per_dv,
+        forced_eids,
         has_ext_a_arc,
         has_ext_b_arc,
+        has_non_dual_bridge,
     })
 }
 
@@ -1273,11 +1823,15 @@ fn compute_multi_source_dijkstra(
     dadj: &[Vec<DualAdjEdge>],
     sources: &[usize],
     forbidden: Option<&[bool]>,
+    excluded_eid: u32,
     cap: f64,
 ) -> Vec<f64> {
     let mut dist = vec![f64::INFINITY; n_dv];
     let mut pq: BinaryHeap<MinHeapEntry<usize>> = BinaryHeap::new();
     for &src in sources {
+        if forbidden.is_some_and(|f| f[src]) {
+            continue;
+        }
         dist[src] = 0.0;
         pq.push(MinHeapEntry::with_tie_breaker(0.0, src, src));
     }
@@ -1291,13 +1845,17 @@ fn compute_multi_source_dijkstra(
             continue;
         }
         for e in &dadj[u] {
-            if forbidden.is_some_and(|f| f[e.to]) {
+            if e.eid == excluded_eid {
+                continue;
+            }
+            let to = e.to as usize;
+            if forbidden.is_some_and(|f| f[to]) {
                 continue;
             }
             let nd = d + e.w;
-            if nd < dist[e.to] && nd <= cap {
-                dist[e.to] = nd;
-                pq.push(MinHeapEntry::with_tie_breaker(nd, e.to, e.to));
+            if nd < dist[to] && nd <= cap {
+                dist[to] = nd;
+                pq.push(MinHeapEntry::with_tie_breaker(nd, to, to));
             }
         }
     }
@@ -1364,7 +1922,7 @@ fn order_start_dual_vertices(dg: &DualFluxGraph, n_dv: usize) -> (Vec<usize>, Ve
             let mut has_a = false;
             let mut has_b = false;
             let mut has_o = false;
-            for &(_, _, rf, _) in &dg.outer_edges_per_dv[dv] {
+            for &(_, rf) in &dg.outer_edges_per_dv[dv] {
                 match rf {
                     -2 => has_a = true,
                     -3 => has_b = true,
@@ -1390,21 +1948,21 @@ fn order_start_dual_vertices(dg: &DualFluxGraph, n_dv: usize) -> (Vec<usize>, Ve
     (start_dvs, is_target_dv)
 }
 
-fn collect_arena_eids(arena: &[ArenaNode], start_idx: usize, out: &mut Vec<usize>) {
+fn collect_arena_eids(arena: &[ArenaNode], start_idx: u32, out: &mut Vec<usize>) {
     out.clear();
     let mut cur = start_idx;
-    while arena[cur].parent != usize::MAX {
-        out.push(arena[cur].eid);
-        cur = arena[cur].parent;
+    while cur != u32::MAX && arena[cur as usize].parent != u32::MAX {
+        out.push(arena[cur as usize].eid as usize);
+        cur = arena[cur as usize].parent;
     }
 }
 
-fn collect_arena_dvs(arena: &[ArenaNode], start_idx: usize, out: &mut Vec<usize>) {
+fn collect_arena_dvs(arena: &[ArenaNode], start_idx: u32, out: &mut Vec<u32>) {
     out.clear();
     let mut cur = start_idx;
-    while cur != usize::MAX {
-        out.push(arena[cur].dv);
-        cur = arena[cur].parent;
+    while cur != u32::MAX {
+        out.push(arena[cur as usize].dv);
+        cur = arena[cur as usize].parent;
     }
 }
 
@@ -1437,53 +1995,49 @@ fn evaluate_cut_candidate(
     None
 }
 
-struct DualSeedCtx<'a> {
-    dadj: &'a [Vec<DualAdjEdge>],
-    h_dist: &'a [f64],
-    forbidden: Option<&'a [bool]>,
-    limit: f64,
-    strict_lt: bool,
-}
-
 struct DualSearchState {
-    use_bitset: bool,
     arena: Vec<ArenaNode>,
+    vis: VisStore,
     pq: BinaryHeap<MinHeapEntry<AStarPayload>>,
     path_eids: Vec<usize>,
-    path_dvs: Vec<usize>,
+    path_dvs: Vec<u32>,
 }
 
 impl DualSearchState {
-    fn new(use_bitset: bool) -> Self {
+    fn new(n_dv: usize, track_simple: bool) -> Self {
         Self {
-            use_bitset,
             arena: Vec::with_capacity(65_536),
+            vis: VisStore::for_n_dv(n_dv, track_simple),
             pq: BinaryHeap::new(),
             path_eids: Vec::new(),
             path_dvs: Vec::new(),
         }
     }
 
-    fn push_edge(
-        &mut self,
-        parent: usize,
-        cur_vis: BitSet512,
-        e: &DualAdjEdge,
-        ng: f64,
-        nf: f64,
-        nflux: i64,
-    ) {
-        let mut nvis = cur_vis;
-        if self.use_bitset {
-            nvis.set(e.to);
-        }
+    fn reset(&mut self, root_dv: usize) {
+        self.arena.clear();
+        self.vis.clear();
+        self.pq.clear();
+        self.arena.push(ArenaNode {
+            parent: u32::MAX,
+            dv: root_dv as u32,
+            eid: u32::MAX,
+        });
+        self.vis.push_root(root_dv);
+    }
+
+    #[inline]
+    fn push_edge(&mut self, parent: u32, e: &DualAdjEdge, ng: f64, nf: f64, nflux: i64) {
         let idx = self.arena.len();
+        if idx >= u32::MAX as usize {
+            return;
+        }
         self.arena.push(ArenaNode {
             parent,
             dv: e.to,
             eid: e.eid,
-            vis_mask: nvis,
         });
+        self.vis.push_with(parent as usize, e.to as usize);
         self.pq.push(MinHeapEntry::with_tie_breaker(
             nf,
             idx,
@@ -1491,55 +2045,636 @@ impl DualSearchState {
                 g_score: ng,
                 dv: e.to,
                 flux_sum: nflux,
-                path_idx: idx,
+                path_idx: idx as u32,
+                last_eid: e.eid,
             },
         ));
     }
 
-    fn seed(&mut self, s_dv: usize, ctx: &DualSeedCtx<'_>) {
-        self.arena.clear();
-        self.pq.clear();
-        let mut root_vis = BitSet512::empty();
-        if self.use_bitset {
-            root_vis.set(s_dv);
+    #[inline]
+    fn path_contains_dv(&mut self, path_idx: u32, dv: u32) -> bool {
+        if matches!(self.vis, VisStore::None) {
+            collect_arena_dvs(&self.arena, path_idx, &mut self.path_dvs);
+            self.path_dvs.contains(&dv)
+        } else {
+            self.vis.contains(path_idx as usize, dv as usize)
         }
-        self.arena.push(ArenaNode {
-            parent: usize::MAX,
-            dv: s_dv,
-            eid: usize::MAX,
-            vis_mask: root_vis,
-        });
+    }
+}
 
-        for e in &ctx.dadj[s_dv] {
-            if ctx.forbidden.is_some_and(|f| f[e.to]) {
-                continue;
+/// O(|E|) pre-pass evaluating 1-edge self-loop enclaves and 2-edge parallel digons.
+fn check_short_donut_cycles(
+    prob: &SubProblem,
+    dg: &DualFluxGraph,
+    blocked: &mut [bool],
+    best: &mut Option<CutSolution>,
+    best_cost: &mut f64,
+) {
+    let mut pair_edges: Vec<((usize, usize), usize, f64, i64)> = Vec::new();
+    for (eid, &(dv1, dv2, lf, rf, w)) in prob.dual_edges.iter().enumerate() {
+        if lf < 0 || rf < 0 || lf == rf {
+            continue;
+        }
+        if dv1 == dv2 {
+            // 1-edge self-loop enclave!
+            if w + 1e-6 < *best_cost
+                && flux_matches_bounds(prob, dg.de_flux[eid])
+                && let Some(sol) =
+                    evaluate_cut_candidate(prob, &dg.tree_adj, &[eid], blocked, *best_cost)
+            {
+                *best_cost = sol.cost;
+                *best = Some(sol);
             }
-            let f = e.w + ctx.h_dist[e.to];
-            let pruned = if ctx.strict_lt {
-                f >= ctx.limit - 1e-6
+        } else {
+            let (a, b, fl) = if dv1 < dv2 {
+                (dv1, dv2, dg.de_flux[eid])
             } else {
-                f > ctx.limit + 1e-6
+                (dv2, dv1, -dg.de_flux[eid])
             };
-            if !pruned {
-                self.push_edge(0, root_vis, e, e.w, f, e.flux);
+            pair_edges.push(((a, b), eid, w, fl));
+        }
+    }
+    pair_edges.sort_unstable_by(|x, y| x.0.cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
+    let mut i = 0;
+    while i < pair_edges.len() {
+        let mut j = i + 1;
+        while j < pair_edges.len() && pair_edges[j].0 == pair_edges[i].0 {
+            j += 1;
+        }
+        if j - i >= 2 {
+            for p in i..j {
+                for q in (p + 1)..j {
+                    let (_, e1, w1, fl1) = pair_edges[p];
+                    let (_, e2, w2, fl2) = pair_edges[q];
+                    if w1 + w2 + 1e-6 < *best_cost
+                        && flux_matches_bounds(prob, fl1 - fl2)
+                        && let Some(sol) = evaluate_cut_candidate(
+                            prob,
+                            &dg.tree_adj,
+                            &[e1, e2],
+                            blocked,
+                            *best_cost,
+                        )
+                    {
+                        *best_cost = sol.cost;
+                        *best = Some(sol);
+                    }
+                }
+            }
+        }
+        i = j;
+    }
+}
+
+enum DomTable {
+    Fast(FastFluxTable),
+    Exact(ExactSimpleDomTable),
+}
+
+impl DomTable {
+    #[inline]
+    fn clear(&mut self) {
+        match self {
+            Self::Fast(t) => t.clear(),
+            Self::Exact(t) => t.clear(),
+        }
+    }
+
+    #[inline]
+    fn accept_on_pop(
+        &mut self,
+        dv: usize,
+        flux: i64,
+        g_score: f64,
+        arena_idx: u32,
+        vis: &VisStore,
+    ) -> bool {
+        match self {
+            Self::Fast(_) => true,
+            Self::Exact(t) => t.check_and_insert(dv, flux, g_score, arena_idx, vis),
+        }
+    }
+
+    #[inline]
+    fn accept_on_push(
+        &mut self,
+        to: usize,
+        is_target: bool,
+        flux: i64,
+        g_score: f64,
+        parent_idx: usize,
+        vis: &VisStore,
+    ) -> bool {
+        match self {
+            Self::Fast(t) => is_target || t.check_and_insert(to, flux, g_score),
+            Self::Exact(t) => {
+                is_target || !t.is_dominated_child(to, flux, g_score, parent_idx, vis)
             }
         }
     }
 }
 
-/// Runs exact planar dual-graph constrained shortest-path A* search on `prob`.
+struct AstarRunCtx<'a> {
+    prob: &'a SubProblem,
+    dg: &'a DualFluxGraph,
+    blocked: &'a mut [bool],
+    best: &'a mut Option<CutSolution>,
+    best_cost: &'a mut f64,
+    pops: &'a mut usize,
+    max_pops: usize,
+    hit_budget: &'a mut bool,
+}
+
+/// Computes a sound upper bound on the population that can be enclosed strictly inside any
+/// closed cycle composed exclusively of dual edges where `edge_allowed(eid)` is `true`.
 ///
-/// Warm-starts pruning with `init_best` if provided. Caps priority-queue expansions at
-/// `max_pops`. When `max_pops` is not exceeded on an exterior-free planar graph, marks
-/// the returned [`CutSolution`] with `proven_optimal = true`.
+/// Any primal face connected to an outer-boundary face (`is_outer_face`) via primal edges NOT
+/// in the allowed barrier cannot lie strictly inside such a cycle. Returns `true` iff the
+/// remaining (potentially trappable) population is `>= min_side_pop`.
+fn primal_trapped_pop_reaches(
+    prob: &SubProblem,
+    dg: &DualFluxGraph,
+    min_side_pop: i64,
+    edge_allowed: impl Fn(usize) -> bool,
+) -> bool {
+    if min_side_pop <= 0 {
+        return true;
+    }
+    let m = prob.m;
+    let mut reached = vec![false; m];
+    let mut q = VecDeque::with_capacity(m);
+    for u in 0..m {
+        if dg.is_outer_face[u] {
+            reached[u] = true;
+            q.push_back(u);
+        }
+    }
+    if q.is_empty() {
+        return true;
+    }
+    let mut outer_pop = 0i64;
+    while let Some(u) = q.pop_front() {
+        outer_pop += prob.pop[u];
+        for &(v, eid) in &dg.tree_adj[u] {
+            if !reached[v] && !edge_allowed(eid) {
+                reached[v] = true;
+                q.push_back(v);
+            }
+        }
+    }
+    prob.total_pop - outer_pop >= min_side_pop
+}
+
+struct ForcedEdgePlan {
+    forced_total_w: f64,
+    outer_impossible: bool,
+    outer_start: Option<(usize, Option<u32>, Vec<usize>)>,
+    cycle_impossible: bool,
+    cycle_seed_eid: Option<usize>,
+}
+
+impl ForcedEdgePlan {
+    fn analyze(prob: &SubProblem, dg: &DualFluxGraph, simple_topology: bool) -> Self {
+        let mut forced_total_w = 0.0;
+        for &eid in &dg.forced_eids {
+            forced_total_w += prob.dual_edges[eid].4;
+        }
+        if !simple_topology || dg.forced_eids.is_empty() {
+            return Self {
+                forced_total_w,
+                outer_impossible: false,
+                outer_start: None,
+                cycle_impossible: false,
+                cycle_seed_eid: None,
+            };
+        }
+
+        // Check degree-1 forced endpoints (cannot belong to any simple closed cycle) and
+        // collect distinct outer dual endpoints of forced edges.
+        let mut has_deg1_forced = false;
+        let mut outer_inc: Vec<(usize, u32)> = Vec::new();
+        for &eid in &dg.forced_eids {
+            let (dv1, dv2, _, _, _) = prob.dual_edges[eid];
+            if dg.dadj[dv1].len() <= 1 || dg.dadj[dv2].len() <= 1 {
+                has_deg1_forced = true;
+            }
+            if dg.is_outer_dv[dv1] {
+                outer_inc.push((dv1, eid as u32));
+            }
+            if dv2 != dv1 && dg.is_outer_dv[dv2] {
+                outer_inc.push((dv2, eid as u32));
+            }
+        }
+
+        outer_inc.sort_unstable();
+        let mut distinct_outer: Vec<(usize, u32, usize)> = Vec::new();
+        for (v, eid) in outer_inc {
+            if let Some(last) = distinct_outer.last_mut()
+                && last.0 == v
+            {
+                last.2 += 1;
+                continue;
+            }
+            distinct_outer.push((v, eid, 1));
+        }
+
+        // Any outer endpoint incident to >= 2 forced edges, or >= 3 distinct outer forced
+        // endpoints, cannot lie on a single simple outer-to-outer cut path.
+        let outer_impossible =
+            distinct_outer.len() > 2 || distinct_outer.iter().any(|&(_, _, cnt)| cnt >= 2);
+        let outer_start = if outer_impossible {
+            None
+        } else if distinct_outer.len() == 2 {
+            let (v1, e1, _) = distinct_outer[0];
+            let (v2, _, _) = distinct_outer[1];
+            Some((v1, Some(e1), vec![v2]))
+        } else if distinct_outer.len() == 1 {
+            let (v1, e1, _) = distinct_outer[0];
+            let targets: Vec<usize> = dg
+                .outer_dvs
+                .iter()
+                .copied()
+                .filter(|&dv| dv != v1)
+                .collect();
+            Some((v1, Some(e1), targets))
+        } else {
+            None
+        };
+
+        Self {
+            forced_total_w,
+            outer_impossible,
+            outer_start,
+            cycle_impossible: has_deg1_forced,
+            cycle_seed_eid: (!has_deg1_forced).then_some(dg.forced_eids[0]),
+        }
+    }
+}
+
+struct OuterPhaseSpec<'a> {
+    start_dvs: &'a [usize],
+    target_dvs: &'a [usize],
+    is_target_dv: &'a [bool],
+    forced_first_eid: Option<u32>,
+}
+
+fn run_outer_paths_phase(
+    ctx: &mut AstarRunCtx<'_>,
+    ws: &mut DualSearchState,
+    dom: &mut DomTable,
+    spec: &OuterPhaseSpec<'_>,
+) {
+    if spec.start_dvs.is_empty() || spec.target_dvs.is_empty() {
+        return;
+    }
+    let mut forbidden_outer = vec![false; ctx.prob.n_dv];
+    let mut h_to_outer = compute_multi_source_dijkstra(
+        ctx.prob.n_dv,
+        &ctx.dg.dadj,
+        spec.target_dvs,
+        None,
+        u32::MAX,
+        *ctx.best_cost,
+    );
+
+    for (si, &s_dv) in spec.start_dvs.iter().enumerate() {
+        if *ctx.pops >= ctx.max_pops {
+            *ctx.hit_budget = true;
+            break;
+        }
+        if si > 0 && si % 12 == 0 {
+            h_to_outer = compute_multi_source_dijkstra(
+                ctx.prob.n_dv,
+                &ctx.dg.dadj,
+                spec.target_dvs,
+                Some(&forbidden_outer),
+                u32::MAX,
+                *ctx.best_cost,
+            );
+        }
+        dom.clear();
+        ws.reset(s_dv);
+        for e in &ctx.dg.dadj[s_dv] {
+            if spec.forced_first_eid.is_some_and(|fe| e.eid != fe) {
+                continue;
+            }
+            let to = e.to as usize;
+            if to == s_dv || forbidden_outer[to] {
+                continue;
+            }
+            let nf = e.w + h_to_outer[to];
+            if nf < *ctx.best_cost - 1e-6 {
+                ws.push_edge(0, e, e.w, nf, e.flux);
+            }
+        }
+
+        while let Some(entry) = ws.pq.pop() {
+            if entry.priority >= *ctx.best_cost - 1e-6 {
+                break;
+            }
+            *ctx.pops += 1;
+            if *ctx.pops >= ctx.max_pops {
+                *ctx.hit_budget = true;
+                break;
+            }
+            let st = entry.payload;
+            let dv = st.dv as usize;
+
+            if spec.is_target_dv[dv] && dv != s_dv {
+                if flux_matches_bounds(ctx.prob, st.flux_sum) {
+                    collect_arena_eids(&ws.arena, st.path_idx, &mut ws.path_eids);
+                    if let Some(sol) = evaluate_cut_candidate(
+                        ctx.prob,
+                        &ctx.dg.tree_adj,
+                        &ws.path_eids,
+                        ctx.blocked,
+                        *ctx.best_cost,
+                    ) {
+                        *ctx.best_cost = sol.cost;
+                        *ctx.best = Some(sol);
+                    }
+                }
+                continue;
+            }
+
+            if !dom.accept_on_pop(dv, st.flux_sum, st.g_score, st.path_idx, &ws.vis) {
+                continue;
+            }
+
+            for e in &ctx.dg.dadj[dv] {
+                let to = e.to as usize;
+                if to == s_dv || forbidden_outer[to] || e.eid == st.last_eid {
+                    continue;
+                }
+                if ws.path_contains_dv(st.path_idx, e.to) {
+                    continue;
+                }
+                let ng = st.g_score + e.w;
+                let nf = ng + h_to_outer[to];
+                if nf >= *ctx.best_cost - 1e-6 {
+                    continue;
+                }
+                let nflux = st.flux_sum + e.flux;
+                if !dom.accept_on_push(
+                    to,
+                    spec.is_target_dv[to],
+                    nflux,
+                    ng,
+                    st.path_idx as usize,
+                    &ws.vis,
+                ) {
+                    continue;
+                }
+                ws.push_edge(st.path_idx, e, ng, nf, nflux);
+            }
+        }
+        // Unconditionally forbid `s_dv` (outer-to-outer cuts are symmetric under reversal).
+        forbidden_outer[s_dv] = true;
+    }
+}
+
+fn search_cycles_from_start_edge(
+    ctx: &mut AstarRunCtx<'_>,
+    ws: &mut DualSearchState,
+    dom: &mut DomTable,
+    s_dv: usize,
+    e_start: DualAdjEdge,
+    cycle_forbidden: &[bool],
+    require_closing_gt_start: bool,
+) {
+    let first_to = e_start.to as usize;
+    if first_to == s_dv || cycle_forbidden[first_to] {
+        return;
+    }
+    let min_return = ctx.dg.dadj[s_dv]
+        .iter()
+        .filter(|e| {
+            let ok_id = if require_closing_gt_start {
+                e.eid > e_start.eid
+            } else {
+                e.eid != e_start.eid
+            };
+            ok_id && (e.to as usize) != s_dv && !cycle_forbidden[e.to as usize]
+        })
+        .map(|e| e.w)
+        .fold(f64::INFINITY, f64::min);
+    if e_start.w + min_return >= *ctx.best_cost - 1e-6 {
+        return;
+    }
+    let cap_rem = *ctx.best_cost - e_start.w;
+    let h_back = compute_multi_source_dijkstra(
+        ctx.prob.n_dv,
+        &ctx.dg.dadj,
+        &[s_dv],
+        Some(cycle_forbidden),
+        e_start.eid,
+        cap_rem,
+    );
+    let f0 = e_start.w + h_back[first_to];
+    if f0 >= *ctx.best_cost - 1e-6 {
+        return;
+    }
+
+    dom.clear();
+    ws.reset(s_dv);
+    ws.push_edge(0, &e_start, e_start.w, f0, e_start.flux);
+
+    while let Some(entry) = ws.pq.pop() {
+        if entry.priority >= *ctx.best_cost - 1e-6 {
+            break;
+        }
+        *ctx.pops += 1;
+        if *ctx.pops >= ctx.max_pops {
+            *ctx.hit_budget = true;
+            break;
+        }
+        let st = entry.payload;
+        let dv = st.dv as usize;
+
+        if !dom.accept_on_pop(dv, st.flux_sum, st.g_score, st.path_idx, &ws.vis) {
+            continue;
+        }
+
+        for e in &ctx.dg.dadj[dv] {
+            if e.eid == st.last_eid {
+                continue;
+            }
+            let to = e.to as usize;
+            if to == s_dv {
+                let ok_close = if require_closing_gt_start {
+                    e.eid > e_start.eid
+                } else {
+                    e.eid != e_start.eid
+                };
+                if ok_close {
+                    let ng = st.g_score + e.w;
+                    let nflux = st.flux_sum + e.flux;
+                    if ng < *ctx.best_cost - 1e-6 && flux_matches_bounds(ctx.prob, nflux) {
+                        collect_arena_eids(&ws.arena, st.path_idx, &mut ws.path_eids);
+                        ws.path_eids.push(e.eid as usize);
+                        if let Some(sol) = evaluate_cut_candidate(
+                            ctx.prob,
+                            &ctx.dg.tree_adj,
+                            &ws.path_eids,
+                            ctx.blocked,
+                            *ctx.best_cost,
+                        ) {
+                            *ctx.best_cost = sol.cost;
+                            *ctx.best = Some(sol);
+                        }
+                    }
+                }
+                continue;
+            }
+            if cycle_forbidden[to] || ws.path_contains_dv(st.path_idx, e.to) {
+                continue;
+            }
+            let ng = st.g_score + e.w;
+            let nf = ng + h_back[to];
+            if nf >= *ctx.best_cost - 1e-6 {
+                continue;
+            }
+            let nflux = st.flux_sum + e.flux;
+            if !dom.accept_on_push(to, false, nflux, ng, st.path_idx as usize, &ws.vis) {
+                continue;
+            }
+            ws.push_edge(st.path_idx, e, ng, nf, nflux);
+        }
+    }
+}
+
+fn run_donut_cycles_phase(
+    ctx: &mut AstarRunCtx<'_>,
+    ws: &mut DualSearchState,
+    dom: &mut DomTable,
+    forced_seed_eid: Option<usize>,
+) {
+    let n_dv = ctx.prob.n_dv;
+    if let Some(feid) = forced_seed_eid {
+        let (dv1, dv2, _, _, w) = ctx.prob.dual_edges[feid];
+        let e_start = DualAdjEdge {
+            to: dv2 as u32,
+            w,
+            flux: ctx.dg.de_flux[feid],
+            eid: feid as u32,
+        };
+        let empty_forb = vec![false; n_dv];
+        search_cycles_from_start_edge(ctx, ws, dom, dv1, e_start, &empty_forb, false);
+        return;
+    }
+
+    // Order outer vertices first, then coarser inter-unit vertices (larger incident edge weight)
+    // before fine urban interior vertices so the Primal-Barrier cutoff terminates early.
+    let mut order: Vec<usize> = (0..n_dv).filter(|&dv| ctx.dg.dadj[dv].len() >= 2).collect();
+    let max_inc_w: Vec<f64> = (0..n_dv)
+        .map(|dv| ctx.dg.dadj[dv].iter().map(|e| e.w).fold(0.0, f64::max))
+        .collect();
+    order.sort_by(|&a, &b| {
+        ctx.dg.is_outer_dv[b]
+            .cmp(&ctx.dg.is_outer_dv[a])
+            .then_with(|| max_inc_w[b].total_cmp(&max_inc_w[a]))
+            .then_with(|| a.cmp(&b))
+    });
+
+    let min_side_pop = ctx.prob.lo_a.min(ctx.prob.total_pop - ctx.prob.hi_a);
+    let mut cycle_forbidden = vec![false; n_dv];
+
+    for (oi, &s_dv) in order.iter().enumerate() {
+        if *ctx.pops >= ctx.max_pops {
+            *ctx.hit_budget = true;
+            break;
+        }
+        // Sound global remaining-graph barrier check: once remaining active dual edges cannot
+        // trap >= min_side_pop away from the outer boundary, no remaining cycle can be feasible!
+        if oi > 0
+            && (oi <= 16 || oi % 4 == 0)
+            && !primal_trapped_pop_reaches(ctx.prob, ctx.dg, min_side_pop, |eid| {
+                let (u, v, lf, rf, _) = ctx.prob.dual_edges[eid];
+                lf >= 0 && rf >= 0 && lf != rf && !cycle_forbidden[u] && !cycle_forbidden[v]
+            })
+        {
+            break;
+        }
+
+        // Cheap O(deg) lower bound: any simple cycle through `s_dv` needs two distinct active edges.
+        let mut min_w1 = f64::INFINITY;
+        let mut min_w2 = f64::INFINITY;
+        for e in &ctx.dg.dadj[s_dv] {
+            let to = e.to as usize;
+            if to != s_dv && !cycle_forbidden[to] {
+                if e.w < min_w1 {
+                    min_w2 = min_w1;
+                    min_w1 = e.w;
+                } else if e.w < min_w2 {
+                    min_w2 = e.w;
+                }
+            }
+        }
+        if min_w1 + min_w2 >= *ctx.best_cost - 1e-6 {
+            cycle_forbidden[s_dv] = true;
+            continue;
+        }
+
+        // Sound per-vertex ball barrier check: any edge (u, v, w) on a cycle through `s_dv` of
+        // length < best_cost satisfies dist(s_dv, u) + w + dist(s_dv, v) < best_cost.
+        if ctx.best_cost.is_finite() {
+            let d_from_s = compute_multi_source_dijkstra(
+                n_dv,
+                &ctx.dg.dadj,
+                &[s_dv],
+                Some(&cycle_forbidden),
+                u32::MAX,
+                *ctx.best_cost,
+            );
+            let lim = *ctx.best_cost - 1e-6;
+            if !primal_trapped_pop_reaches(ctx.prob, ctx.dg, min_side_pop, |eid| {
+                let (u, v, lf, rf, w) = ctx.prob.dual_edges[eid];
+                lf >= 0
+                    && rf >= 0
+                    && lf != rf
+                    && !cycle_forbidden[u]
+                    && !cycle_forbidden[v]
+                    && d_from_s[u] + w + d_from_s[v] < lim
+            }) {
+                cycle_forbidden[s_dv] = true;
+                continue;
+            }
+        }
+
+        // 2x symmetry breaking: explore each incident edge `e_start` once, closing only on `eid > e_start.eid`.
+        for &e_start in &ctx.dg.dadj[s_dv] {
+            if *ctx.pops >= ctx.max_pops {
+                *ctx.hit_budget = true;
+                break;
+            }
+            search_cycles_from_start_edge(ctx, ws, dom, s_dv, e_start, &cycle_forbidden, true);
+        }
+        cycle_forbidden[s_dv] = true;
+    }
+}
+
+/// Runs complete planar dual-graph constrained shortest-path + donut-hole A* search on `prob`.
+///
+/// - When `exact_prove == false` (heuristic mode): uses fast push-time dominance over simple paths
+///   and finishes with `greedy_polish_2way`.
+/// - When `exact_prove == true` (certification mode): uses sound simple-path Pareto-subset
+///   dominance (`g_prev <= g && V_prev ⊆ V`), forced opposite-pin edge reduction, and primal-barrier
+///   trapped-population cycle pruning; certifies `proven_exhaustive = true` iff the search exhausts
+///   both outer paths and all 1/2/3+/tangent donut cycles on a simply-connected exterior-free
+///   planar graph without hitting `max_pops`.
 #[must_use]
-pub fn solve_dual_astar(
+pub fn solve_dual_astar_ex(
     prob: &SubProblem,
     init_best: Option<CutSolution>,
     max_pops: usize,
-) -> Option<CutSolution> {
+    exact_prove: bool,
+) -> DualAstarOutcome {
     if prob.n_dv == 0 || prob.dual_edges.is_empty() || prob.m < 2 {
-        return init_best;
+        return DualAstarOutcome {
+            best: init_best,
+            proven_exhaustive: false,
+            unproven_reason: Some("empty_dual_graph"),
+        };
     }
 
     let root = (0..prob.m)
@@ -1547,367 +2682,143 @@ pub fn solve_dual_astar(
         .or_else(|| (0..prob.m).find(|&u| prob.touches_b[u]))
         .unwrap_or(0);
     let Some(dg) = build_dual_flux_graph(prob, root) else {
-        return init_best;
+        return DualAstarOutcome {
+            best: init_best,
+            proven_exhaustive: false,
+            unproven_reason: Some("disconnected_dual_faces"),
+        };
     };
 
     let mut best = init_best;
     let mut best_cost = best.as_ref().map_or(f64::INFINITY, |b| b.cost);
-    let (start_dvs, is_target_dv) = order_start_dual_vertices(&dg, prob.n_dv);
-    let h_to_outer =
-        compute_multi_source_dijkstra(prob.n_dv, &dg.dadj, &dg.outer_dvs, None, f64::INFINITY);
-
-    let ext_free = !dg.has_ext_a_arc && !dg.has_ext_b_arc;
-    let use_bitset = prob.n_dv <= BitSet512::CAPACITY;
-    let mut pops = 0usize;
-    let mut hit_budget = false;
-
-    let mut ws = DualSearchState::new(use_bitset);
-    let mut seen_best = FastFluxTable::new(16_384);
-    let mut forbidden_outer = vec![false; prob.n_dv];
     let mut blocked = vec![false; prob.dual_edges.len()];
 
-    for &s_dv in &start_dvs {
-        if pops >= max_pops {
-            hit_budget = true;
-            break;
-        }
-        seen_best.clear();
-        ws.seed(
-            s_dv,
-            &DualSeedCtx {
-                dadj: &dg.dadj,
-                h_dist: &h_to_outer,
-                forbidden: ext_free.then_some(forbidden_outer.as_slice()),
-                limit: best_cost,
-                strict_lt: true,
-            },
-        );
+    let ext_free = !dg.has_ext_a_arc && !dg.has_ext_b_arc;
+    let simple_topology = ext_free && !prob.has_interior_holes && !dg.has_non_dual_bridge;
+    let forced = ForcedEdgePlan::analyze(prob, &dg, simple_topology);
 
-        while let Some(entry) = ws.pq.pop() {
-            if entry.priority >= best_cost - 1e-6 {
-                break;
-            }
-            pops += 1;
-            if pops >= max_pops {
-                hit_budget = true;
-                break;
-            }
-            let st = entry.payload;
-
-            if is_target_dv[st.dv] && st.dv != s_dv {
-                if flux_matches_bounds(prob, st.flux_sum) {
-                    collect_arena_eids(&ws.arena, st.path_idx, &mut ws.path_eids);
-                    if let Some(sol) = evaluate_cut_candidate(
-                        prob,
-                        &dg.tree_adj,
-                        &ws.path_eids,
-                        &mut blocked,
-                        best_cost,
-                    ) {
-                        best_cost = sol.cost;
-                        best = Some(sol);
-                    }
-                }
-                continue;
-            }
-
-            if !seen_best.check_and_insert(st.dv, st.flux_sum, st.g_score) {
-                continue;
-            }
-
-            let cur_vis = ws.arena[st.path_idx].vis_mask;
-            if !use_bitset {
-                collect_arena_dvs(&ws.arena, st.path_idx, &mut ws.path_dvs);
-            }
-
-            for e in &dg.dadj[st.dv] {
-                if e.to == s_dv || (ext_free && forbidden_outer[e.to]) {
-                    continue;
-                }
-                if (use_bitset && cur_vis.get(e.to)) || (!use_bitset && ws.path_dvs.contains(&e.to))
-                {
-                    continue;
-                }
-                let ng = st.g_score + e.w;
-                let nf = ng + h_to_outer[e.to];
-                let nflux = st.flux_sum + e.flux;
-                if nf < best_cost - 1e-6 && !seen_best.is_dominated(e.to, nflux, ng) {
-                    ws.push_edge(st.path_idx, cur_vis, e, ng, nf, nflux);
-                }
-            }
-        }
-
-        if ext_free {
-            forbidden_outer[s_dv] = true;
-        }
-    }
-
-    if let Some(ref mut sol) = best {
-        if prob.is_feasible(&sol.side).is_some() {
-            greedy_polish_2way(prob, sol);
-        }
-        if !hit_budget && ext_free {
+    // Every feasible cut must include all opposite-pin dual edges; prune immediately if >= best_cost.
+    if forced.forced_total_w >= best_cost - 1e-6 {
+        let can_certify = exact_prove && simple_topology;
+        if let Some(ref mut sol) = best
+            && can_certify
+        {
             sol.proven_optimal = true;
         }
-    }
-    best
-}
-
-struct EnumRecorder<'a> {
-    prob: &'a SubProblem,
-    tree_adj: &'a [Vec<(usize, usize)>],
-    max_cut: f64,
-    blocked: Vec<bool>,
-    seen_masks: HashSet<Vec<u8>>,
-    out_sols: Vec<CutSolution>,
-}
-
-impl EnumRecorder<'_> {
-    fn try_record(&mut self, cut_eids: &[usize]) {
-        let Some(comp) =
-            partition_from_cut_edges(self.prob.m, self.tree_adj, cut_eids, &mut self.blocked)
-        else {
-            return;
+        return DualAstarOutcome {
+            best,
+            proven_exhaustive: can_certify,
+            unproven_reason: (!can_certify).then_some("forced_lower_bound_pruned_noncert"),
         };
-        for flip in 0..2 {
-            let side: Vec<u8> = if flip == 0 {
-                comp.clone()
-            } else {
-                comp.iter().map(|&c| 1 - c).collect()
-            };
-            let mut pop_a = 0i64;
-            let mut cnt_a = 0usize;
-            let mut start_a = usize::MAX;
-            for u in 0..self.prob.m {
-                if side[u] == 0 {
-                    pop_a += self.prob.pop[u];
-                    cnt_a += 1;
-                    if start_a == usize::MAX {
-                        start_a = u;
-                    }
-                }
-            }
-            if pop_a >= self.prob.lo_a
-                && pop_a <= self.prob.hi_a
-                && cnt_a > 0
-                && cnt_a < self.prob.m
-                && self.prob.is_side_connected(&side, 0, start_a, cnt_a)
-            {
-                let cost = self.prob.eval_cost(&side);
-                if cost <= self.max_cut + 1e-6 && self.seen_masks.insert(side.clone()) {
-                    self.out_sols.push(CutSolution {
-                        side,
-                        pop_a,
-                        cost,
-                        proven_optimal: false,
-                    });
-                }
-            }
-        }
     }
-}
 
-fn enumerate_outer_paths(
-    dg: &DualFluxGraph,
-    rec: &mut EnumRecorder<'_>,
-    forbidden: &mut [bool],
-    max_pops: usize,
-    pops: &mut usize,
-) -> bool {
-    let prob = rec.prob;
-    let h_to_outer =
-        compute_multi_source_dijkstra(prob.n_dv, &dg.dadj, &dg.outer_dvs, None, f64::INFINITY);
-    let use_bitset = prob.n_dv <= BitSet512::CAPACITY;
-    let mut ws = DualSearchState::new(use_bitset);
+    // Pre-pass: exact O(|E|) check for 1-edge self-loop enclaves & 2-edge parallel digons.
+    check_short_donut_cycles(prob, &dg, &mut blocked, &mut best, &mut best_cost);
 
-    for &s_dv in &dg.outer_dvs {
-        if *pops >= max_pops {
-            return true;
-        }
-        ws.seed(
-            s_dv,
-            &DualSeedCtx {
-                dadj: &dg.dadj,
-                h_dist: &h_to_outer,
-                forbidden: Some(forbidden),
-                limit: rec.max_cut,
-                strict_lt: false,
-            },
-        );
+    let (default_starts, default_is_target) = order_start_dual_vertices(&dg, prob.n_dv);
 
-        while let Some(entry) = ws.pq.pop() {
-            if entry.priority > rec.max_cut + 1e-6 {
-                break;
-            }
-            *pops += 1;
-            if *pops >= max_pops {
-                return true;
-            }
-            let st = entry.payload;
-            if dg.is_outer_dv[st.dv] && st.dv != s_dv {
-                if flux_matches_bounds(prob, st.flux_sum) {
-                    collect_arena_eids(&ws.arena, st.path_idx, &mut ws.path_eids);
-                    rec.try_record(&ws.path_eids);
-                }
-                continue;
-            }
-            let cur_vis = ws.arena[st.path_idx].vis_mask;
-            if !use_bitset {
-                collect_arena_dvs(&ws.arena, st.path_idx, &mut ws.path_dvs);
-            }
-            for e in &dg.dadj[st.dv] {
-                if e.to == s_dv || forbidden[e.to] {
-                    continue;
-                }
-                if (use_bitset && cur_vis.get(e.to)) || (!use_bitset && ws.path_dvs.contains(&e.to))
-                {
-                    continue;
-                }
-                let ng = st.g_score + e.w;
-                let nf = ng + h_to_outer[e.to];
-                if nf <= rec.max_cut + 1e-6 {
-                    ws.push_edge(st.path_idx, cur_vis, e, ng, nf, st.flux_sum + e.flux);
-                }
-            }
-        }
-        forbidden[s_dv] = true;
-    }
-    false
-}
-
-fn enumerate_interior_cycles(
-    dg: &DualFluxGraph,
-    rec: &mut EnumRecorder<'_>,
-    forbidden: &mut [bool],
-    max_pops: usize,
-    pops: &mut usize,
-) -> bool {
-    let prob = rec.prob;
-    let use_bitset = prob.n_dv <= BitSet512::CAPACITY;
-    let inner_dvs: Vec<usize> = (0..prob.n_dv)
-        .filter(|&dv| !dg.is_outer_dv[dv] && !dg.dadj[dv].is_empty())
-        .collect();
-    let mut ws = DualSearchState::new(use_bitset);
-
-    for &s_dv in &inner_dvs {
-        if *pops >= max_pops {
-            return true;
-        }
-        let h_back = compute_multi_source_dijkstra(
-            prob.n_dv,
-            &dg.dadj,
-            &[s_dv],
-            Some(forbidden),
-            rec.max_cut,
-        );
-        ws.seed(
-            s_dv,
-            &DualSeedCtx {
-                dadj: &dg.dadj,
-                h_dist: &h_back,
-                forbidden: Some(forbidden),
-                limit: rec.max_cut,
-                strict_lt: false,
-            },
-        );
-
-        while let Some(entry) = ws.pq.pop() {
-            if entry.priority > rec.max_cut + 1e-6 {
-                break;
-            }
-            *pops += 1;
-            if *pops >= max_pops {
-                return true;
-            }
-            let st = entry.payload;
-            let cur_vis = ws.arena[st.path_idx].vis_mask;
-            if !use_bitset {
-                collect_arena_dvs(&ws.arena, st.path_idx, &mut ws.path_dvs);
-            }
-            let prev_eid = ws.arena[st.path_idx].eid;
-
-            for e in &dg.dadj[st.dv] {
-                if e.eid == prev_eid {
-                    continue;
-                }
-                if e.to == s_dv {
-                    let ng = st.g_score + e.w;
-                    if ng <= rec.max_cut + 1e-6 && flux_matches_bounds(prob, st.flux_sum + e.flux) {
-                        ws.path_eids.clear();
-                        ws.path_eids.push(e.eid);
-                        let mut cur = st.path_idx;
-                        while ws.arena[cur].parent != usize::MAX {
-                            ws.path_eids.push(ws.arena[cur].eid);
-                            cur = ws.arena[cur].parent;
-                        }
-                        if ws.path_eids.len() >= 3 {
-                            rec.try_record(&ws.path_eids);
-                        }
-                    }
-                    continue;
-                }
-                if forbidden[e.to]
-                    || (use_bitset && cur_vis.get(e.to))
-                    || (!use_bitset && ws.path_dvs.contains(&e.to))
-                {
-                    continue;
-                }
-                let ng = st.g_score + e.w;
-                let nf = ng + h_back[e.to];
-                if nf <= rec.max_cut + 1e-6 {
-                    ws.push_edge(st.path_idx, cur_vis, e, ng, nf, st.flux_sum + e.flux);
-                }
-            }
-        }
-        forbidden[s_dv] = true;
-    }
-    false
-}
-
-/// Exact zero-false-pruning enumeration of all balanced connected 2-way cuts (Side A
-/// population in `[lo_a, hi_a]`) with cut length `<= max_cut` on a planar [`SubProblem`].
-///
-/// Includes outer-to-outer simple paths and (when `include_interior_cycles == true`)
-/// interior simple cycles for embedded/donut districts. Does not prune by `(dv, flux)`
-/// dominance so every distinct geographic shape within budget is enumerated.
-///
-/// Returns `(unique_solutions_sorted_by_cost, proven_exhausted)`.
-#[must_use]
-pub fn enumerate_dual_cuts(
-    prob: &SubProblem,
-    max_cut: f64,
-    include_interior_cycles: bool,
-    max_pops: usize,
-) -> (Vec<CutSolution>, bool) {
-    if prob.n_dv == 0 || prob.dual_edges.is_empty() || prob.m < 2 {
-        return (Vec::new(), false);
-    }
-    let Some(dg) = build_dual_flux_graph(prob, 0) else {
-        return (Vec::new(), false);
-    };
-
-    let mut rec = EnumRecorder {
-        prob,
-        tree_adj: &dg.tree_adj,
-        max_cut,
-        blocked: vec![false; prob.dual_edges.len()],
-        seen_masks: HashSet::new(),
-        out_sols: Vec::new(),
-    };
-    let mut forbidden = vec![false; prob.n_dv];
     let mut pops = 0usize;
+    let mut hit_budget = false;
+    let mut ws = DualSearchState::new(prob.n_dv, true);
+    let mut dom = if exact_prove {
+        DomTable::Exact(ExactSimpleDomTable::new(16_384))
+    } else {
+        DomTable::Fast(FastFluxTable::new(16_384))
+    };
 
-    let mut hit_budget = enumerate_outer_paths(&dg, &mut rec, &mut forbidden, max_pops, &mut pops);
-    if include_interior_cycles && !hit_budget {
-        hit_budget = enumerate_interior_cycles(&dg, &mut rec, &mut forbidden, max_pops, &mut pops);
+    let mut ctx = AstarRunCtx {
+        prob,
+        dg: &dg,
+        blocked: &mut blocked,
+        best: &mut best,
+        best_cost: &mut best_cost,
+        pops: &mut pops,
+        max_pops,
+        hit_budget: &mut hit_budget,
+    };
+
+    let hit_budget_outer = if dg.outer_dvs.len() >= 2 && !forced.outer_impossible {
+        if let Some((v1, fe1, ref targets)) = forced.outer_start {
+            let mut is_tgt = vec![false; prob.n_dv];
+            for &t in targets {
+                is_tgt[t] = true;
+            }
+            let starts = [v1];
+            let spec = OuterPhaseSpec {
+                start_dvs: &starts,
+                target_dvs: targets,
+                is_target_dv: &is_tgt,
+                forced_first_eid: fe1,
+            };
+            run_outer_paths_phase(&mut ctx, &mut ws, &mut dom, &spec);
+        } else {
+            let spec = OuterPhaseSpec {
+                start_dvs: &default_starts,
+                target_dvs: &dg.outer_dvs,
+                is_target_dv: &default_is_target,
+                forced_first_eid: None,
+            };
+            run_outer_paths_phase(&mut ctx, &mut ws, &mut dom, &spec);
+        }
+        *ctx.hit_budget
+    } else {
+        false
+    };
+
+    // Phase 2: bounded interior + outer-tangent donut-hole cycle search.
+    let run_donut =
+        !hit_budget_outer && !forced.cycle_impossible && (!dg.has_ext_a_arc || !dg.has_ext_b_arc);
+    let hit_budget_donut = if run_donut {
+        run_donut_cycles_phase(&mut ctx, &mut ws, &mut dom, forced.cycle_seed_eid);
+        *ctx.hit_budget
+    } else {
+        false
+    };
+
+    let unproven_reason = if !exact_prove {
+        Some("heuristic_mode")
+    } else if hit_budget_outer {
+        Some("hit_budget_outer")
+    } else if hit_budget_donut {
+        Some("hit_budget_donut")
+    } else if !ext_free {
+        Some("has_external_arcs")
+    } else if prob.has_interior_holes {
+        Some("has_interior_holes")
+    } else if dg.has_non_dual_bridge {
+        Some("has_non_dual_bridge")
+    } else {
+        None
+    };
+    let can_certify = unproven_reason.is_none();
+
+    if let Some(ref mut sol) = best {
+        if can_certify {
+            sol.proven_optimal = true;
+        } else if prob.is_feasible(&sol.side).is_some() {
+            greedy_polish_2way(prob, sol);
+        }
     }
 
-    rec.out_sols.sort_by(|a, b| a.cost.total_cmp(&b.cost));
-    (rec.out_sols, !hit_budget)
+    DualAstarOutcome {
+        best,
+        proven_exhaustive: can_certify,
+        unproven_reason,
+    }
 }
 
-/// Builds a [`SubProblem`] from a [`StateGraph`] VTD grouping, inducing both deterministic
-/// primal adjacency and the exact contracted planar dual graph.
+/// Heuristic / fast entry point for planar dual-graph A* (with push-time dominance & polish).
+#[must_use]
+pub fn solve_dual_astar(
+    prob: &SubProblem,
+    init_best: Option<CutSolution>,
+    max_pops: usize,
+) -> DualAstarOutcome {
+    solve_dual_astar_ex(prob, init_best, max_pops, false)
+}
+
+/// Builds a [`SubProblem`] from a [`StateGraph`] VTD grouping, inducing deterministic
+/// primal adjacency, multi-component external bridge masks, and the contracted planar dual graph.
 #[must_use]
 pub fn build_subproblem_from_vtd_groups(g: &StateGraph, spec: SubProblemSpec<'_>) -> SubProblem {
     let m = spec.m;
@@ -1939,11 +2850,8 @@ pub fn build_subproblem_from_vtd_groups(g: &StateGraph, spec: SubProblemSpec<'_>
     }
     let total_pop: i64 = pop.iter().sum();
 
-    // BTreeMap keeps primal neighbor lists in deterministic sorted order across runs.
-    let mut pair_w: BTreeMap<(usize, usize), f64> = BTreeMap::new();
-    let mut pair_dra: BTreeMap<(usize, usize), bool> = BTreeMap::new();
-
-    for &(u, v, in_dra, w) in &g.edges {
+    let mut raw_pairs: Vec<((usize, usize), f64)> = Vec::new();
+    for &(u, v, w) in &g.edges {
         let gu = vtd_group[u];
         let gv = vtd_group[v];
         if gu == gv {
@@ -1953,50 +2861,57 @@ pub fn build_subproblem_from_vtd_groups(g: &StateGraph, spec: SubProblemSpec<'_>
             let a = gu as usize;
             let b = gv as usize;
             let key = if a < b { (a, b) } else { (b, a) };
-            *pair_w.entry(key).or_insert(0.0) += w;
-            if in_dra {
-                pair_dra.insert(key, true);
-            }
+            raw_pairs.push((key, w));
         } else if gu >= 0 {
             let a = gu as usize;
             if gv == -2 {
                 ext_w_a[a] += w;
-                if in_dra {
-                    touches_a[a] = true;
-                }
+                touches_a[a] = true;
             } else if gv == -3 {
                 ext_w_b[a] += w;
-                if in_dra {
-                    touches_b[a] = true;
-                }
+                touches_b[a] = true;
             }
         } else if gv >= 0 {
             let b = gv as usize;
             if gu == -2 {
                 ext_w_a[b] += w;
-                if in_dra {
-                    touches_a[b] = true;
-                }
+                touches_a[b] = true;
             } else if gu == -3 {
                 ext_w_b[b] += w;
-                if in_dra {
-                    touches_b[b] = true;
-                }
+                touches_b[b] = true;
             }
         }
     }
 
+    raw_pairs.sort_unstable_by_key(|&(pair, _)| pair);
     let mut adj = vec![Vec::new(); m];
-    for (&(a, b), &w) in &pair_w {
-        if pair_dra.get(&(a, b)).copied().unwrap_or(false) {
-            adj[a].push((b, w));
-            adj[b].push((a, w));
+    let mut i = 0;
+    while i < raw_pairs.len() {
+        let (a, b) = raw_pairs[i].0;
+        let mut w_sum = raw_pairs[i].1;
+        let mut j = i + 1;
+        while j < raw_pairs.len() && raw_pairs[j].0 == (a, b) {
+            w_sum += raw_pairs[j].1;
+            j += 1;
         }
+        adj[a].push((b, w_sum));
+        adj[b].push((a, w_sum));
+        i = j;
     }
 
-    let (n_dv, dual_edges) = induce_contracted_dual(g, vtd_group);
-    let req_a = spec.require_touch_a && touches_a.iter().any(|&x| x);
-    let req_b = spec.require_touch_b && touches_b.iter().any(|&x| x);
+    // Track multi-component external A (-2) and external B (-3) attachments accurately.
+    let (ext_a_mask, req_ext_a_mask) = if spec.require_touch_a {
+        compute_ext_component_masks(g, vtd_group, m, -2)
+    } else {
+        (Vec::new(), 0)
+    };
+    let (ext_b_mask, req_ext_b_mask) = if spec.require_touch_b {
+        compute_ext_component_masks(g, vtd_group, m, -3)
+    } else {
+        (Vec::new(), 0)
+    };
+
+    let (n_dv, dual_edges, sub_holes) = induce_contracted_dual(g, vtd_group);
 
     SubProblem {
         m,
@@ -2009,51 +2924,114 @@ pub fn build_subproblem_from_vtd_groups(g: &StateGraph, spec: SubProblemSpec<'_>
         ext_w_b,
         touches_a,
         touches_b,
-        require_touch_a: req_a,
-        require_touch_b: req_b,
+        ext_a_mask,
+        ext_b_mask,
+        req_ext_a_mask,
+        req_ext_b_mask,
+        require_touch_a: spec.require_touch_a,
+        require_touch_b: spec.require_touch_b,
         pinned: spec.pinned,
         cx,
         cy,
         n_dv,
         dual_edges,
+        has_interior_holes: g.has_interior_holes || sub_holes,
     }
+}
+
+fn compute_ext_component_masks(
+    g: &StateGraph,
+    vtd_group: &[i32],
+    m: usize,
+    marker: i32,
+) -> (Vec<u64>, u64) {
+    let mut comp_id = vec![usize::MAX; g.n];
+    let mut n_comp = 0usize;
+    let mut q = VecDeque::new();
+    for v in 0..g.n {
+        if vtd_group[v] == marker && comp_id[v] == usize::MAX {
+            let cid = n_comp;
+            n_comp += 1;
+            comp_id[v] = cid;
+            q.push_back(v);
+            while let Some(u) = q.pop_front() {
+                for e in &g.adj[u] {
+                    if vtd_group[e.to] == marker && comp_id[e.to] == usize::MAX {
+                        comp_id[e.to] = cid;
+                        q.push_back(e.to);
+                    }
+                }
+            }
+        }
+    }
+    if n_comp <= 1 || n_comp > 64 {
+        return (Vec::new(), 0);
+    }
+    let mut masks = vec![0u64; m];
+    for &(u, v, _) in &g.edges {
+        if vtd_group[u] >= 0 && vtd_group[v] == marker {
+            masks[vtd_group[u] as usize] |= 1u64 << comp_id[v];
+        } else if vtd_group[v] >= 0 && vtd_group[u] == marker {
+            masks[vtd_group[v] as usize] |= 1u64 << comp_id[u];
+        }
+    }
+    let req_mask = if n_comp == 64 {
+        u64::MAX
+    } else {
+        (1u64 << n_comp) - 1
+    };
+    (masks, req_mask)
 }
 
 type DualEdgeTuple = (usize, usize, i32, i32, f64);
 
-fn induce_contracted_dual(g: &StateGraph, vtd_group: &[i32]) -> (usize, Vec<DualEdgeTuple>) {
+fn induce_contracted_dual(g: &StateGraph, vtd_group: &[i32]) -> (usize, Vec<DualEdgeTuple>, bool) {
     let mut raw_de: Vec<DualEdgeTuple> = Vec::new();
-    let mut dv_map: HashMap<usize, usize> = HashMap::new();
+    let mut dv_map = vec![usize::MAX; g.n_dv];
     let mut next_dv = 0usize;
+    let mut has_holes = false;
 
     for de in &g.dual_edges {
         let gl = if de.lf >= 0 {
             vtd_group[de.lf as usize]
         } else {
-            -1
+            if de.lf < -1 {
+                has_holes = true;
+            }
+            de.lf
         };
         let gr = if de.rf >= 0 {
             vtd_group[de.rf as usize]
         } else {
-            -1
+            if de.rf < -1 {
+                has_holes = true;
+            }
+            de.rf
         };
         if gl == gr || (gl < 0 && gr < 0) {
             continue;
         }
-        let d1 = *dv_map.entry(de.dv1).or_insert_with(|| {
+        let d1 = if dv_map[de.dv1] == usize::MAX {
             let id = next_dv;
+            dv_map[de.dv1] = id;
             next_dv += 1;
             id
-        });
-        let d2 = *dv_map.entry(de.dv2).or_insert_with(|| {
+        } else {
+            dv_map[de.dv1]
+        };
+        let d2 = if dv_map[de.dv2] == usize::MAX {
             let id = next_dv;
+            dv_map[de.dv2] = id;
             next_dv += 1;
             id
-        });
+        } else {
+            dv_map[de.dv2]
+        };
         raw_de.push((d1, d2, gl, gr, de.w));
     }
 
-    contract_dual_chains(next_dv, &raw_de)
+    let (n_dv, contracted) = contract_dual_chains(next_dv, &raw_de);
+    (n_dv, contracted, has_holes)
 }
 
 fn contract_dual_chains(n_dv: usize, raw_de: &[DualEdgeTuple]) -> (usize, Vec<DualEdgeTuple>) {
@@ -2107,7 +3085,7 @@ fn contract_dual_chains(n_dv: usize, raw_de: &[DualEdgeTuple]) -> (usize, Vec<Du
                  is_junc_ref: &[bool],
                  vis: &mut [bool],
                  get_id: &mut dyn FnMut(usize) -> usize,
-                 out: &mut Vec<(usize, usize, i32, i32, f64)>| {
+                 out: &mut Vec<DualEdgeTuple>| {
         vis[first_e] = true;
         let (_, _, l0, r0, w0) = raw_de[first_e];
         let (lf, rf) = if first_fwd { (l0, r0) } else { (r0, l0) };
@@ -2152,17 +3130,26 @@ fn contract_dual_chains(n_dv: usize, raw_de: &[DualEdgeTuple]) -> (usize, Vec<Du
     (cnt_dv, out)
 }
 
-/// Contracts a [`SubProblem`] by merging groups according to `map: &[usize]` (`0..prob.m -> 0..coarse_m`).
-///
-/// Every coarse supernode should be connected in `prob.adj` and not merge conflicting pins
-/// (`pinned == 0` with `pinned == 1`). Any valid 2-way cut of the contracted problem expands
-/// directly to a valid cut of `prob` with identical cut length.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Single-pass multilevel contraction aggregates node attributes, masks, and flat adjacency"
+)]
 fn contract_subproblem(prob: &SubProblem, map: &[usize], coarse_m: usize) -> SubProblem {
     let mut pop = vec![0i64; coarse_m];
     let mut ext_w_a = vec![0.0f64; coarse_m];
     let mut ext_w_b = vec![0.0f64; coarse_m];
     let mut touches_a = vec![false; coarse_m];
     let mut touches_b = vec![false; coarse_m];
+    let mut ext_a_mask = if prob.ext_a_mask.len() == prob.m {
+        vec![0u64; coarse_m]
+    } else {
+        Vec::new()
+    };
+    let mut ext_b_mask = if prob.ext_b_mask.len() == prob.m {
+        vec![0u64; coarse_m]
+    } else {
+        Vec::new()
+    };
     let mut pinned = vec![-1i8; coarse_m];
     let mut wx = vec![0.0f64; coarse_m];
     let mut wy = vec![0.0f64; coarse_m];
@@ -2178,11 +3165,13 @@ fn contract_subproblem(prob: &SubProblem, map: &[usize], coarse_m: usize) -> Sub
         ext_w_b[cu] += prob.ext_w_b[u];
         touches_a[cu] |= prob.touches_a[u];
         touches_b[cu] |= prob.touches_b[u];
+        if !ext_a_mask.is_empty() {
+            ext_a_mask[cu] |= prob.ext_a_mask[u];
+        }
+        if !ext_b_mask.is_empty() {
+            ext_b_mask[cu] |= prob.ext_b_mask[u];
+        }
         if prob.pinned[u] >= 0 {
-            debug_assert!(
-                pinned[cu] < 0 || pinned[cu] == prob.pinned[u],
-                "contract_subproblem merged conflicting pins"
-            );
             pinned[cu] = prob.pinned[u];
         }
         wx[cu] += prob.cx[u] * (p as f64);
@@ -2204,22 +3193,32 @@ fn contract_subproblem(prob: &SubProblem, map: &[usize], coarse_m: usize) -> Sub
         }
     }
 
-    let mut pair_w: BTreeMap<(usize, usize), f64> = BTreeMap::new();
+    let mut raw_pairs: Vec<((usize, usize), f64)> = Vec::new();
     for u in 0..prob.m {
         let cu = map[u];
         for &(v, w) in &prob.adj[u] {
             if u < v {
                 let cv = map[v];
                 if cu != cv {
-                    *pair_w.entry((cu.min(cv), cu.max(cv))).or_insert(0.0) += w;
+                    raw_pairs.push(((cu.min(cv), cu.max(cv)), w));
                 }
             }
         }
     }
+    raw_pairs.sort_unstable_by_key(|&(pair, _)| pair);
     let mut adj = vec![Vec::new(); coarse_m];
-    for ((a, b), w) in pair_w {
-        adj[a].push((b, w));
-        adj[b].push((a, w));
+    let mut i = 0;
+    while i < raw_pairs.len() {
+        let (a, b) = raw_pairs[i].0;
+        let mut w_sum = raw_pairs[i].1;
+        let mut j = i + 1;
+        while j < raw_pairs.len() && raw_pairs[j].0 == (a, b) {
+            w_sum += raw_pairs[j].1;
+            j += 1;
+        }
+        adj[a].push((b, w_sum));
+        adj[b].push((a, w_sum));
+        i = j;
     }
 
     let mut dv_map = vec![usize::MAX; prob.n_dv];
@@ -2254,6 +3253,10 @@ fn contract_subproblem(prob: &SubProblem, map: &[usize], coarse_m: usize) -> Sub
         ext_w_b,
         touches_a,
         touches_b,
+        ext_a_mask,
+        ext_b_mask,
+        req_ext_a_mask: prob.req_ext_a_mask,
+        req_ext_b_mask: prob.req_ext_b_mask,
         require_touch_a: prob.require_touch_a,
         require_touch_b: prob.require_touch_b,
         pinned,
@@ -2261,6 +3264,7 @@ fn contract_subproblem(prob: &SubProblem, map: &[usize], coarse_m: usize) -> Sub
         cy,
         n_dv,
         dual_edges,
+        has_interior_holes: prob.has_interior_holes,
     }
 }
 
@@ -2319,7 +3323,6 @@ fn build_corridor_map(
             }
         }
     } else {
-        // Long seam (> max_free nodes at dist == 0): keep up to max_free seam nodes uncontracted.
         for u in 0..prob.m {
             if dist[u] == 0 && next_id < max_free {
                 map[u] = next_id;
@@ -2359,11 +3362,7 @@ fn build_corridor_map(
     Some((map, extra_pin, next_id))
 }
 
-/// Discrete geodesic active-contour polish for large 2-way subproblems (`m > 360`).
-///
-/// Contracts the interior regions far from the current seam into pinned supernodes so the
-/// seam corridor (`<= 300` nodes) fits inside exact planar [`solve_dual_astar`], then lifts
-/// and re-centers for up to 3 iterations.
+/// Discrete geodesic active-contour polish for large 2-way subproblems (`m > 180`).
 #[must_use]
 pub fn polish_seam_corridor_dual_astar(
     prob: &SubProblem,
@@ -2371,12 +3370,13 @@ pub fn polish_seam_corridor_dual_astar(
     da_budget: usize,
 ) -> CutSolution {
     let mut cur = init.clone();
-    if prob.m <= 360 || prob.dual_edges.is_empty() || da_budget == 0 {
+    if prob.m <= 180 || prob.dual_edges.is_empty() || da_budget == 0 {
         return cur;
     }
 
     for _pass in 0..3 {
-        let Some((map, extra_pin, coarse_m)) = build_corridor_map(prob, &cur.side, 300) else {
+        let max_free = 300.min(prob.m.saturating_sub(4));
+        let Some((map, extra_pin, coarse_m)) = build_corridor_map(prob, &cur.side, max_free) else {
             break;
         };
         let mut cprob = contract_subproblem(prob, &map, coarse_m);
@@ -2398,7 +3398,7 @@ pub fn polish_seam_corridor_dual_astar(
             pop_a: c_pa,
             proven_optimal: false,
         };
-        let Some(csol) = solve_dual_astar(&cprob, Some(c_init), da_budget) else {
+        let Some(csol) = solve_dual_astar(&cprob, Some(c_init), da_budget).best else {
             break;
         };
 
@@ -2486,20 +3486,23 @@ pub fn solve_multilevel_2way(
     let mut best = solve_primal_2way_with_init(prob, init_side, restarts, iters, seed);
 
     if prob.m <= da_cap && da_budget > 0 {
-        if let Some(da_sol) = solve_dual_astar(prob, best.clone(), da_budget) {
-            if best.as_ref().is_none_or(|b| da_sol.cost + 1e-6 < b.cost) {
-                best = Some(da_sol);
-            }
+        let out = solve_dual_astar(prob, best.clone(), da_budget);
+        if let Some(da_sol) = out.best
+            && best.as_ref().is_none_or(|b| {
+                da_sol.cost + 1e-6 < b.cost
+                    || ((da_sol.cost - b.cost).abs() <= 1e-6 && da_sol.proven_optimal)
+            })
+        {
+            best = Some(da_sol);
         }
         return best;
     }
 
-    // For large subproblems (m > da_cap), coarsen via heavy-edge matching down to <= 260
-    // supernodes, solve globally with Dual-A*, uncoarsen, and refine with Corridor Dual-A*.
-    if prob.m > da_cap && da_budget > 0 {
+    if prob.m > da_cap && da_budget > 0 && prob.total_pop >= 2 {
+        let coarsen_target = da_cap.min(260);
         let mut levels: Vec<(SubProblem, Vec<usize>)> = Vec::new();
         let mut cur_p = prob.clone();
-        while cur_p.m > 260 && levels.len() < 8 {
+        while cur_p.m > coarsen_target && levels.len() < 8 {
             let Some((next_p, map)) = heavy_edge_coarsen_once(&cur_p) else {
                 break;
             };
@@ -2511,27 +3514,31 @@ pub fn solve_multilevel_2way(
             let mut coarse_p = cur_p;
             coarse_p.lo_a = (prob.lo_a - max_c_pop).max(1);
             coarse_p.hi_a = (prob.hi_a + max_c_pop).min(prob.total_pop - 1);
-            let c_init = solve_primal_2way(&coarse_p, 8, 6_000, seed ^ 0x4c0a_5e11);
-            let c_sol = solve_dual_astar(&coarse_p, c_init.clone(), da_budget / 2).or(c_init);
-            if let Some(mut sol) = c_sol {
-                let mut cur_side = sol.side;
-                for (fine_p, map) in levels.into_iter().rev() {
-                    let mut proj = vec![0u8; fine_p.m];
-                    for u in 0..fine_p.m {
-                        proj[u] = cur_side[map[u]];
+            if coarse_p.lo_a <= coarse_p.hi_a {
+                let c_init = solve_primal_2way(&coarse_p, 8, 6_000, seed ^ 0x4c0a_5e11);
+                let c_sol = solve_dual_astar(&coarse_p, c_init.clone(), da_budget / 2)
+                    .best
+                    .or(c_init);
+                if let Some(mut sol) = c_sol {
+                    let mut cur_side = sol.side;
+                    for (fine_p, map) in levels.into_iter().rev() {
+                        let mut proj = vec![0u8; fine_p.m];
+                        for u in 0..fine_p.m {
+                            proj[u] = cur_side[map[u]];
+                        }
+                        cur_side = proj;
                     }
-                    cur_side = proj;
-                }
-                if let Some(refined) = solve_primal_2way_with_init(
-                    prob,
-                    Some(&cur_side),
-                    4,
-                    iters.min(8_000),
-                    seed ^ 0x71f0_1234,
-                ) {
-                    sol = refined;
-                    if best.as_ref().is_none_or(|b| sol.cost + 1e-6 < b.cost) {
-                        best = Some(sol);
+                    if let Some(refined) = solve_primal_2way_with_init(
+                        prob,
+                        Some(&cur_side),
+                        4,
+                        iters.min(8_000),
+                        seed ^ 0x71f0_1234,
+                    ) {
+                        sol = refined;
+                        if best.as_ref().is_none_or(|b| sol.cost + 1e-6 < b.cost) {
+                            best = Some(sol);
+                        }
                     }
                 }
             }
@@ -2547,32 +3554,42 @@ pub fn solve_multilevel_2way(
 mod tests {
     use super::*;
 
-    #[test]
-    fn primal_2way_and_zero_pop_polish_find_exact_cut() {
-        // Chain 0(pop 100) --10-- 1(pop 0) --1-- 2(pop 100)
-        // Optimal cut separates {0,1} from {2} with cost 1.0.
-        let prob = SubProblem {
-            m: 3,
-            pop: vec![100, 0, 100],
-            total_pop: 200,
-            lo_a: 95,
-            hi_a: 105,
-            adj: vec![vec![(1, 10.0)], vec![(0, 10.0), (2, 1.0)], vec![(1, 1.0)]],
-            ext_w_a: vec![0.0; 3],
-            ext_w_b: vec![0.0; 3],
-            touches_a: vec![false; 3],
-            touches_b: vec![false; 3],
+    fn base_prob(m: usize, pop: Vec<i64>, lo_a: i64, hi_a: i64) -> SubProblem {
+        let total_pop = pop.iter().sum();
+        SubProblem {
+            m,
+            pop,
+            total_pop,
+            lo_a,
+            hi_a,
+            adj: vec![Vec::new(); m],
+            ext_w_a: vec![0.0; m],
+            ext_w_b: vec![0.0; m],
+            touches_a: vec![false; m],
+            touches_b: vec![false; m],
+            ext_a_mask: Vec::new(),
+            ext_b_mask: Vec::new(),
+            req_ext_a_mask: 0,
+            req_ext_b_mask: 0,
             require_touch_a: false,
             require_touch_b: false,
-            pinned: vec![-1; 3],
-            cx: vec![0.0, 1.0, 2.0],
-            cy: vec![0.0; 3],
+            pinned: vec![-1; m],
+            cx: vec![0.0; m],
+            cy: vec![0.0; m],
             n_dv: 0,
             dual_edges: Vec::new(),
-        };
+            has_interior_holes: false,
+        }
+    }
+
+    #[test]
+    fn primal_2way_and_zero_pop_polish_find_exact_cut() {
+        let mut prob = base_prob(3, vec![100, 0, 100], 95, 105);
+        prob.adj = vec![vec![(1, 10.0)], vec![(0, 10.0), (2, 1.0)], vec![(1, 1.0)]];
+        prob.cx = vec![0.0, 1.0, 2.0];
 
         let mut side = vec![0u8, 1, 1];
-        assert!(prob.polish_zero_pop(&mut side));
+        assert!(prob.polish_zero_pop(&mut side).is_some());
         assert_eq!(side, vec![0, 0, 1]);
         assert!((prob.eval_cost(&side) - 1.0).abs() < 1e-9);
 
@@ -2584,44 +3601,163 @@ mod tests {
     }
 
     #[test]
+    fn solve_dual_astar_finds_1edge_2edge_3edge_and_tangent_donuts() {
+        // 1) 1-edge self-loop enclave: face 0 (inner city, pop 100) completely surrounded by
+        //    face 1 (outer ring, pop 100), separated by a single dual self-loop of length 10.0.
+        let mut p1 = base_prob(2, vec![100, 100], 95, 105);
+        p1.adj = vec![vec![(1, 10.0)], vec![(0, 10.0)]];
+        p1.n_dv = 2;
+        p1.dual_edges = vec![(0, 0, 0, 1, 10.0), (1, 1, 1, -1, 100.0)];
+        let out1 = solve_dual_astar_ex(&p1, None, 10_000, true);
+        assert!(out1.proven_exhaustive);
+        assert!(out1.best.is_some_and(|s| (s.cost - 10.0).abs() < 1e-6));
+
+        // 2) 2-edge parallel digon donut: face 0 (center, pop 100) bordered by faces 1 & 2 (50 each).
+        //    Outer-to-outer cut between 1 and 2 costs 40+40=80; interior digon around 0 costs 5+5=10!
+        let mut p2 = base_prob(3, vec![100, 50, 50], 95, 105);
+        p2.adj = vec![
+            vec![(1, 5.0), (2, 5.0)],
+            vec![(0, 5.0), (2, 80.0)],
+            vec![(0, 5.0), (1, 80.0)],
+        ];
+        // Dual vertices: 0,1 = inner junctions around face 0; 2,3 = outer boundary junctions.
+        p2.n_dv = 4;
+        p2.dual_edges = vec![
+            (0, 1, 0, 1, 5.0),
+            (1, 0, 0, 2, 5.0),
+            (0, 2, 2, 1, 40.0),
+            (1, 3, 1, 2, 40.0),
+            (2, 3, 1, -1, 100.0),
+            (3, 2, 2, -1, 100.0),
+        ];
+        let out2 = solve_dual_astar_ex(&p2, None, 10_000, true);
+        assert!(out2.proven_exhaustive);
+        let sol2 = out2.best.as_ref();
+        assert!(sol2.is_some_and(|s| (s.cost - 10.0).abs() < 1e-6 && s.proven_optimal));
+
+        // 3) 4-edge interior donut loop: 3x3 grid where center cell 4 (pop 100) is surrounded by
+        //    8 outer ring cells (pop 12 or 13 summing to 100). Cut around center costs 4*2 = 8,
+        //    whereas any outer-to-outer cut crosses >= 3 heavy outer spokes (cost >= 60)!
+        let mut p3 = base_prob(9, vec![13, 12, 13, 12, 100, 12, 13, 12, 13], 98, 102);
+        // 3x3 grid faces 0..9 in Cartesian (x=c, y=r), dual vertices 0..16 on (0..4)x(0..4) lattice
+        p3.n_dv = 16;
+        let dv = |r: usize, c: usize| r * 4 + c;
+        let mut add_grid_edge =
+            |u: usize, v: usize, d1: usize, d2: usize, lf: usize, rf: usize, w: f64| {
+                p3.adj[u].push((v, w));
+                p3.adj[v].push((u, w));
+                p3.dual_edges.push((d1, d2, lf as i32, rf as i32, w));
+            };
+        for r in 0..3 {
+            for c in 0..3 {
+                let u = r * 3 + c;
+                if c + 1 < 3 {
+                    let v = r * 3 + (c + 1);
+                    let w = if u == 4 || v == 4 { 2.0 } else { 30.0 };
+                    // Vertical dual edge going UP (r -> r+1): left=u, right=v.
+                    add_grid_edge(u, v, dv(r, c + 1), dv(r + 1, c + 1), u, v, w);
+                }
+                if r + 1 < 3 {
+                    let v = (r + 1) * 3 + c;
+                    let w = if u == 4 || v == 4 { 2.0 } else { 30.0 };
+                    // Horizontal dual edge going RIGHT (c -> c+1): left=v, right=u.
+                    add_grid_edge(u, v, dv(r + 1, c), dv(r + 1, c + 1), v, u, w);
+                }
+            }
+        }
+        // Exterior boundary dual edges (left = inside or outside consistently)
+        for c in 0..3 {
+            p3.dual_edges
+                .push((dv(0, c), dv(0, c + 1), c as i32, -1, 50.0));
+            p3.dual_edges
+                .push((dv(3, c), dv(3, c + 1), -1, (6 + c) as i32, 50.0));
+        }
+        for r in 0..3 {
+            p3.dual_edges
+                .push((dv(r, 0), dv(r + 1, 0), -1, (r * 3) as i32, 50.0));
+            p3.dual_edges
+                .push((dv(r, 3), dv(r + 1, 3), (r * 3 + 2) as i32, -1, 50.0));
+        }
+        let out3 = solve_dual_astar_ex(&p3, None, 50_000, true);
+        assert!(out3.proven_exhaustive);
+        assert!(
+            out3.best
+                .is_some_and(|s| (s.cost - 8.0).abs() < 1e-6 && s.proven_optimal)
+        );
+
+        // 4) Boundary-tangent 3-edge donut cycle: face 0 (pop 100) touches the outer boundary ONLY
+        //    at dual vertex 0 (outer), surrounded by faces 1, 2, 3 (pop 33, 34, 33) which form a
+        //    ring around face 0 with heavy spokes (cost 50 each), while face 0's 3 inner edges cost 3 each.
+        let mut p4 = base_prob(4, vec![100, 33, 34, 33], 98, 102);
+        p4.adj = vec![
+            vec![(1, 3.0), (2, 3.0), (3, 3.0)],
+            vec![(0, 3.0), (2, 50.0), (3, 50.0)],
+            vec![(0, 3.0), (1, 50.0), (3, 50.0)],
+            vec![(0, 3.0), (1, 50.0), (2, 50.0)],
+        ];
+        // Dual vertices: 0 = outer boundary tangent vertex, 1,2 = inner vertices of triangle around face 0,
+        // 3,4 = other outer vertices.
+        p4.n_dv = 5;
+        p4.dual_edges = vec![
+            // Triangle around face 0 (cost 3+3+3 = 9), tangent to outer boundary at dv 0:
+            (0, 1, 1, 0, 3.0),
+            (1, 2, 2, 0, 3.0),
+            (2, 0, 3, 0, 3.0),
+            // Heavy outer spokes connecting inner ring faces 1, 2, 3:
+            (0, 3, 3, 1, 50.0),
+            (1, 3, 1, 2, 50.0),
+            (2, 4, 2, 3, 50.0),
+            // Exterior boundary edges around outer vertices 0, 3, 4:
+            (0, 3, 1, -1, 100.0),
+            (3, 4, 2, -1, 100.0),
+            (4, 0, 3, -1, 100.0),
+        ];
+        let out4 = solve_dual_astar_ex(&p4, None, 20_000, true);
+        assert!(out4.proven_exhaustive);
+        assert!(
+            out4.best
+                .is_some_and(|s| (s.cost - 9.0).abs() < 1e-6 && s.proven_optimal)
+        );
+    }
+
+    #[test]
     fn fast_flux_table_tracks_dominance_and_clears_in_o1() {
         let mut table = FastFluxTable::new(1024);
         assert!(table.check_and_insert(3, 500, 10.0));
-        assert!(table.is_dominated(3, 500, 10.0));
+        assert!(!table.check_and_insert(3, 500, 10.0));
         assert!(!table.check_and_insert(3, 500, 12.0));
         assert!(table.check_and_insert(3, 500, 8.0));
         table.clear();
-        assert!(!table.is_dominated(3, 500, 10.0));
+        assert!(table.check_and_insert(3, 500, 10.0));
+
+        // ExactSimpleDomTable: prunes only when g_prev <= g AND V_prev ⊆ V.
+        let mut vis = VisStore::for_n_dv(16, true);
+        vis.push_root(0); // idx 0: {0}
+        vis.push_with(0, 1); // idx 1: {0, 1}
+        vis.push_with(1, 2); // idx 2: {0, 1, 2} (superset of idx 1)
+        vis.push_with(0, 3); // idx 3: {0, 3} (incomparable with idx 1)
+        let mut exact = ExactSimpleDomTable::new(1024);
+        assert!(exact.check_and_insert(1, 500, 10.0, 1, &vis));
+        // Superset {0,1,2} at higher cost 12.0 is soundly dominated by {0,1} at 10.0.
+        assert!(!exact.check_and_insert(1, 500, 12.0, 2, &vis));
+        // Incomparable {0,3} at higher cost 12.0 is NOT dominated!
+        assert!(exact.check_and_insert(1, 500, 12.0, 3, &vis));
+        exact.clear();
+        assert!(exact.check_and_insert(1, 500, 12.0, 2, &vis));
     }
 
     #[test]
     fn contract_subproblem_preserves_cut_cost_and_feasibility() {
-        // 4-node chain: 0(50) --8-- 1(50) --2-- 2(50) --9-- 3(50)
-        // Contract {0,1} -> 0 and {2,3} -> 1 => 2-node problem with cut cost 2.0.
-        let prob = SubProblem {
-            m: 4,
-            pop: vec![50, 50, 50, 50],
-            total_pop: 200,
-            lo_a: 95,
-            hi_a: 105,
-            adj: vec![
-                vec![(1, 8.0)],
-                vec![(0, 8.0), (2, 2.0)],
-                vec![(1, 2.0), (3, 9.0)],
-                vec![(2, 9.0)],
-            ],
-            ext_w_a: vec![0.0; 4],
-            ext_w_b: vec![0.0; 4],
-            touches_a: vec![false; 4],
-            touches_b: vec![false; 4],
-            require_touch_a: false,
-            require_touch_b: false,
-            pinned: vec![0, -1, -1, 1],
-            cx: vec![0.0, 1.0, 2.0, 3.0],
-            cy: vec![0.0; 4],
-            n_dv: 0,
-            dual_edges: Vec::new(),
-        };
+        let mut prob = base_prob(4, vec![50, 50, 50, 50], 95, 105);
+        prob.adj = vec![
+            vec![(1, 8.0)],
+            vec![(0, 8.0), (2, 2.0)],
+            vec![(1, 2.0), (3, 9.0)],
+            vec![(2, 9.0)],
+        ];
+        prob.pinned = vec![0, -1, -1, 1];
+        prob.cx = vec![0.0, 1.0, 2.0, 3.0];
+
         let coarse = contract_subproblem(&prob, &[0, 0, 1, 1], 2);
         assert_eq!(coarse.m, 2);
         assert_eq!(coarse.pop, vec![100, 100]);

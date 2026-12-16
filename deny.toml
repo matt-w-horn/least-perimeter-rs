@@ -4,6 +4,7 @@
 [advisories]
 version = 2
 yanked = "deny"
+unsound = "all"
 
 [licenses]
 version = 2

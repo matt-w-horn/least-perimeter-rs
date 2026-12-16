@@ -2,8 +2,10 @@
 /target/
 **/*.rs.bk
 
-# Local solver outputs and temporary files
+# Local solver data, outputs, and temporary files
+/data/
 /outputs/
+**/__pycache__/
 *.csv
 *.jsonl
 *.tmp

@@ -1,6 +1,6 @@
 //! Zero-dependency, panic-free command-line argument parser.
 
-use crate::config::{Metric, Rule3Threshold, SolveConfig};
+use crate::config::SolveConfig;
 use crate::error::{Result, SolverError};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -21,7 +21,7 @@ pub enum CliAction {
 pub struct CliOptions {
     /// Human-readable label (e.g., `"RI"` or graph filename stem) for logging.
     pub label: String,
-    /// Input `graph.txt` file path.
+    /// Input `graph.txt` (v3 single-metric `dra_geod`) file path.
     pub graph_path: PathBuf,
     /// Optional input GEOIDs path (`metadata.json` or newline-delimited `.txt`).
     pub geoids_path: Option<PathBuf>,
@@ -41,7 +41,7 @@ pub struct CliOptions {
 #[must_use]
 pub fn usage_text() -> String {
     format!(
-        "least-perimeter {} — Zero-dependency Rust solver & exact optimality certifier\n\
+        "least-perimeter {} — Zero-dependency Rust solver & exact optimality certifier (Dec 15 FAQ rules)\n\
          \n\
          USAGE:\n\
            least-perimeter <STATE> [OPTIONS]\n\
@@ -49,26 +49,21 @@ pub fn usage_text() -> String {
          \n\
          INPUTS:\n\
            <STATE>                        Two-letter state code (loads data/processed/<STATE>/graph.txt)\n\
-           --graph <PATH>                 Explicit path to a preprocessed graph.txt file\n\
+           --graph <PATH>                 Explicit path to a preprocessed v3 graph.txt file\n\
            --geoids <PATH>                Explicit path to GEOIDs (.txt or metadata.json)\n\
          \n\
          OPTIONS:\n\
-           --metric <NAME>                dra_geod (default), dra_hav, or tiger_geod\n\
-           --rule3-threshold <MODE>       target (default) or min_pop\n\
            --threads <N>                  Worker threads (default: available parallelism)\n\
-           --max-splits <S>               Explicit upper bound on Level-1 splits\n\
            --init-csv <PATH>              Warm-start DRA CSV to polish and seed the pool\n\
            --polish-only                  With --init-csv, run multi-trajectory LNS only\n\
            --out <PATH>                   Output DRA CSV path (GEOID20,District header)\n\
-           --also-1split                  For 2-seat states, also solve a 1-split comparison\n\
            --seed <N>                     Deterministic PRNG seed (default: 42)\n\
-           --relaxed-rule5                Relax strict Rule 5 sub-unit preservation\n\
-           --pure-perimeter               Minimize perimeter under K - 1 ceiling\n\
            --deep                         Run deeper multi-restart SA search\n\
            --ultra                        Enable high-compute multi-core search, 3-opt LNS, and deep proving\n\
            --trials <N>                   Override multi-start trial count\n\
            --lns-seconds <SECS>           Override per-plan LNS polish time limit in seconds\n\
-           --prove                        Run exact Dual-A* / Pigeonhole B&B optimality certification\n\
+           --prove                        Run exact donut-aware Dual-A* optimality certification (2-seat)\n\
+           --lock-whole-l1 <c1,c2,...>    Lock Level-1 indices as intact whole-county pop-exempt seats\n\
            --dump-pool <PATH>             Export unique discovered districts to JSONL\n\
            --subset-l1 <c1,c2,...>        Restrict to a whole-county cluster (requires --sub-seats)\n\
            --sub-seats <K>                Seat count for --subset-l1 cluster\n\
@@ -101,13 +96,25 @@ fn parse_f64(raw: &str, flag: &str) -> Result<f64> {
         .map_err(|_| SolverError::InvalidCli(format!("invalid float '{raw}' for '{flag}'")))
 }
 
+fn parse_usize_csv(raw: &str, flag: &str) -> Result<BTreeSet<usize>> {
+    let mut set = BTreeSet::new();
+    for tok in raw.split(',').filter(|s| !s.is_empty()) {
+        set.insert(parse_usize(tok, flag)?);
+    }
+    if set.is_empty() {
+        return Err(SolverError::InvalidCli(format!(
+            "{flag} requires at least one integer L1 index"
+        )));
+    }
+    Ok(set)
+}
+
 /// Parses command-line arguments (excluding `argv[0]`).
 ///
 /// # Errors
 ///
 /// Returns [`SolverError::InvalidCli`] or [`SolverError::InvalidConfig`] on malformed flags,
 /// missing required values, or inconsistent options.
-#[allow(clippy::too_many_lines)]
 pub fn parse_args(args: &[String]) -> Result<CliAction> {
     if args.is_empty() {
         return Err(SolverError::InvalidCli(
@@ -134,19 +141,9 @@ pub fn parse_args(args: &[String]) -> Result<CliAction> {
             "--geoids" => geoids_path = Some(PathBuf::from(next_arg(args, &mut i, arg)?)),
             "--init-csv" => init_csv = Some(PathBuf::from(next_arg(args, &mut i, arg)?)),
             "--polish-only" => config.polish_only = true,
-            "--metric" => config.metric = next_arg(args, &mut i, arg)?.parse::<Metric>()?,
-            "--rule3-threshold" => {
-                config.rule3_threshold = next_arg(args, &mut i, arg)?.parse::<Rule3Threshold>()?;
-            }
             "--threads" => config.threads = parse_usize(next_arg(args, &mut i, arg)?, arg)?,
-            "--max-splits" => {
-                config.max_splits = Some(parse_usize(next_arg(args, &mut i, arg)?, arg)?);
-            }
             "--out" => out_csv = Some(PathBuf::from(next_arg(args, &mut i, arg)?)),
-            "--also-1split" => config.also_1split = true,
             "--seed" => config.seed = parse_u64(next_arg(args, &mut i, arg)?, arg)?,
-            "--relaxed-rule5" => config.strict_rule5 = false,
-            "--pure-perimeter" => config.pure_perimeter = true,
             "--deep" => config.deep = true,
             "--ultra" => {
                 config.ultra = true;
@@ -159,21 +156,16 @@ pub fn parse_args(args: &[String]) -> Result<CliAction> {
                 config.lns_seconds = Some(parse_f64(next_arg(args, &mut i, arg)?, arg)?);
             }
             "--prove" => config.prove = true,
+            "--lock-whole-l1" => {
+                let raw = next_arg(args, &mut i, arg)?;
+                config.lock_whole_l1 = parse_usize_csv(raw, arg)?.into_iter().collect();
+            }
             "--dump-pool" => {
                 config.dump_pool_path = Some(PathBuf::from(next_arg(args, &mut i, arg)?));
             }
             "--subset-l1" => {
                 let raw = next_arg(args, &mut i, arg)?;
-                let mut set = BTreeSet::new();
-                for tok in raw.split(',').filter(|s| !s.is_empty()) {
-                    set.insert(parse_usize(tok, arg)?);
-                }
-                if set.is_empty() {
-                    return Err(SolverError::InvalidCli(
-                        "--subset-l1 requires at least one integer L1 index".to_string(),
-                    ));
-                }
-                subset_l1 = Some(set);
+                subset_l1 = Some(parse_usize_csv(raw, arg)?);
             }
             "--sub-seats" => {
                 sub_seats = Some(parse_usize(next_arg(args, &mut i, arg)?, arg)?);
@@ -270,17 +262,14 @@ mod tests {
             "examples/data/ri_graph.txt",
             "--geoids",
             "examples/data/ri_geoids.txt",
-            "--metric",
-            "dra_geod",
-            "--rule3-threshold",
-            "min_pop",
             "--threads",
             "4",
-            "--also-1split",
             "--seed",
             "7",
             "--deep",
             "--prove",
+            "--lock-whole-l1",
+            "3,12",
             "--out",
             "out.csv",
         ]))?;
@@ -289,16 +278,16 @@ mod tests {
         };
         assert_eq!(opts.config.threads, 4);
         assert_eq!(opts.config.seed, 7);
-        assert_eq!(
-            opts.config.rule3_threshold,
-            Rule3Threshold::MinimumPopulation
-        );
-        assert!(opts.config.also_1split && opts.config.deep && opts.config.prove);
+        assert_eq!(opts.config.lock_whole_l1, vec![3, 12]);
+        assert!(opts.config.deep && opts.config.prove);
         Ok(())
     }
 
     #[test]
-    fn rejects_missing_flag_values_and_mismatched_subset() {
+    fn rejects_obsolete_and_malformed_flags() {
+        assert!(parse_args(&vec_s(&["RI", "--metric", "dra_geod"])).is_err());
+        assert!(parse_args(&vec_s(&["RI", "--rule3-threshold", "min_pop"])).is_err());
+        assert!(parse_args(&vec_s(&["RI", "--relaxed-rule5"])).is_err());
         assert!(parse_args(&vec_s(&["RI", "--threads"])).is_err());
         assert!(parse_args(&vec_s(&["RI", "--threads", "0"])).is_err());
         assert!(parse_args(&vec_s(&["RI", "--subset-l1", "1,2"])).is_err());
