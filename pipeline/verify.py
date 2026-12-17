@@ -5,10 +5,12 @@ Verifies any DRA precinct/block assignment CSV directly against raw DRA v07 GeoJ
 Demographics, and TIGER 2020 COUSUB / TABBLOCK20 — without trusting solver output.
 
 Modes:
-  verify.py <ST> <csv>               Verify a single state's CSV (detailed rule breakdown).
-  verify.py --all <csv_dir>          Audit all 44 states in <csv_dir> (supports <ST>.csv or <Name>_<ST>.csv).
-  verify.py --diag <ST> <csv>        Print detailed per-district, per-block, and MCD diagnostics.
-  verify.py --package <in> <out>     Verify all 44 states and build upload zip + UPLOAD_CHECKLIST.csv.
+  verify.py <ST> <csv>                    Verify a single state's CSV (detailed rule breakdown).
+  verify.py --all <csv_dir>               Audit all 44 states in <csv_dir> (supports <ST>.csv or <Name>_<ST>.csv).
+  verify.py --diag <ST> <csv>             Print detailed per-district, per-block, and MCD diagnostics.
+  verify.py --package <in> <out>          Verify all 44 states and build upload zip + UPLOAD_CHECKLIST.csv.
+  Add --dra-check to any mode to cross-validate against DRA's official `rdapy` engine, Karney
+  GeographicLib WGS84 geodesic perimeter, and live `dra2020/dra-types` default dataset rules.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ import argparse
 import csv
 import io
 import json
+import re
 import shutil
 import sys
 import zipfile
@@ -25,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import geopandas as gpd
+import requests
 from pyproj import Geod
 from shapely.geometry import shape
 from shapely.geometry.polygon import orient
@@ -184,11 +188,235 @@ def _check_contiguity(
     return len(errs) == 0, errs
 
 
+_DRA_TYPES_URL = "https://raw.githubusercontent.com/dra2020/dra-types/master/lib/datasets.ts"
+_DRA_LIVE_ADJ_CACHE: tuple[set[str] | None, str | None] | None = None
+
+
+def _verify_live_dra_prison_adj_defaults() -> tuple[bool, str | None]:
+    """Cross-checks `PRISON_ADJ_STATES` against DRA's live `dra2020/dra-types/lib/datasets.ts`."""
+    global _DRA_LIVE_ADJ_CACHE
+    if _DRA_LIVE_ADJ_CACHE is None:
+        try:
+            resp = requests.get(_DRA_TYPES_URL, timeout=10)
+            resp.raise_for_status()
+            src = resp.text
+            m_fn = re.search(r"export function usesPrisonerAdjust\b.*?^}", src, flags=re.S | re.M)
+            if not m_fn:
+                _DRA_LIVE_ADJ_CACHE = (None, "Could not parse usesPrisonerAdjust in dra-types/lib/datasets.ts")
+            else:
+                body = m_fn.group(0)
+                m_cong = re.search(
+                    r"((?:case\s+'[A-Z]{2}':\s*)+)return\s*\([^;]*planType\s*===\s*'congress'",
+                    body,
+                    flags=re.S,
+                )
+                if not m_cong:
+                    _DRA_LIVE_ADJ_CACHE = (None, "Could not parse congressional switch branch in usesPrisonerAdjust")
+                else:
+                    live_states = set(re.findall(r"case\s+'([A-Z]{2})':", m_cong.group(1)))
+                    _DRA_LIVE_ADJ_CACHE = (live_states, None)
+        except Exception as exc:  # noqa: BLE001
+            _DRA_LIVE_ADJ_CACHE = (None, f"Live dra-types check unreachable: {exc}")
+
+    live_states, fetch_err = _DRA_LIVE_ADJ_CACHE
+    if fetch_err is not None or live_states is None:
+        return True, fetch_err
+    live_44 = live_states & set(ALL_STATES)
+    if live_44 != set(PRISON_ADJ_STATES):
+        return False, (
+            f"DRA live usesPrisonerAdjust mismatch: dra-types={sorted(live_44)} "
+            f"vs state_config.PRISON_ADJ_STATES={sorted(PRISON_ADJ_STATES)}"
+        )
+    return True, None
+
+
+def _karney_interiors_mi(geom: Any) -> float:
+    """Computes Karney GeographicLib WGS84 perimeter (miles) of interior hole rings only."""
+    from geographiclib.geodesic import Geodesic
+
+    geod = Geodesic.WGS84
+    total_m = 0.0
+    for poly in _iter_polys(geom):
+        for ring in poly.interiors:
+            coords = list(ring.coords)
+            if len(coords) < 4:
+                continue
+            gp = geod.Polygon()
+            for x, y in coords[:-1]:
+                gp.AddPoint(float(y), float(x))
+            _, perim_m, _ = gp.Compute()
+            total_m += abs(float(perim_m))
+    return total_m / METERS_PER_MILE
+
+
+def _run_dra_engine_check(
+    st: str,
+    seats: int,
+    raw_geoids: list[str],
+    dra_graph: dict[str, list[str]],
+    unit_ids: list[str],
+    unit_dist: dict[str, int],
+    unit_pop: dict[str, int],
+    unit_parent_vtd: dict[str, str],
+    adj_map: dict[str, set[str]],
+    geoms_by_dist: dict[int, list[Any]],
+    split_vtds_blocks: dict[str, list[str]],
+    exempt_districts: set[int],
+    pyproj_total_mi: float,
+    total_pop: int,
+    *,
+    live_dra_defaults: bool = True,
+) -> tuple[dict[str, Any], list[str], list[str]]:
+    """Cross-validates a plan using DRA's official `rdapy` package and Karney GeographicLib."""
+    try:
+        import rdapy
+        from rdapy.compactness.pypoly import get_polygon_attributes
+        from shapely.ops import unary_union
+    except ImportError as exc:
+        raise RuntimeError(
+            "DRA engine validation requires `rdapy>=3.2` (`pip install -r pipeline/requirements.txt`)."
+        ) from exc
+
+    dra_errs: list[str] = []
+    dra_warns: list[str] = []
+
+    # 1. Live dra2020/dra-types default dataset parity check.
+    live_defaults_status = "skipped"
+    if live_dra_defaults:
+        ok_live, live_msg = _verify_live_dra_prison_adj_defaults()
+        if not ok_live:
+            dra_errs.append(str(live_msg))
+            live_defaults_status = "mismatch"
+        elif live_msg is not None:
+            dra_warns.append(live_msg)
+            live_defaults_status = "offline"
+        else:
+            live_defaults_status = "verified"
+
+    # 2. DRA rdapy.graph independent contiguity & embeddedness check on raw DRA adjacency graph.
+    if not split_vtds_blocks:
+        eval_graph: dict[str, list[str]] = dra_graph
+        unassigned_vtds = len(set(raw_geoids) - set(unit_dist.keys()))
+    else:
+        eval_graph = {u: sorted(nbs) for u, nbs in adj_map.items()}
+        unassigned_vtds = 0
+    if unassigned_vtds > 0:
+        dra_errs.append(f"DRA check: {unassigned_vtds} unassigned VTDs")
+
+    inverted: dict[int, set[str]] = {d: set() for d in range(1, seats + 1)}
+    for uid in unit_ids:
+        d = unit_dist[uid]
+        if 1 <= d <= seats:
+            inverted[d].add(uid)
+
+    disconnected_dists: list[int] = []
+    embedded_dists: list[int] = []
+    for d in range(1, seats + 1):
+        d_nodes = sorted(inverted[d])
+        if not d_nodes:
+            disconnected_dists.append(d)
+            dra_errs.append(f"DRA rdapy.graph: District {d} has 0 assigned units")
+            continue
+        if not rdapy.is_connected(d_nodes, eval_graph):
+            comps = rdapy.connected_subsets(d_nodes, eval_graph)
+            disconnected_dists.append(d)
+            dra_errs.append(
+                f"DRA rdapy.graph.is_connected FAIL: District {d} has {len(comps)} components"
+            )
+        if not split_vtds_blocks and rdapy.is_embedded(d, unit_dist, inverted, eval_graph):
+            embedded_dists.append(d)
+
+    # 3. DRA rdapy.equal peak-to-trough population deviation on non-exempt districts.
+    dist_pops = [sum(unit_pop[u] for u in inverted[d]) for d in range(1, seats + 1)]
+    unassigned_pop = total_pop - sum(dist_pops)
+    if unassigned_pop != 0:
+        dra_errs.append(f"DRA check: unassigned_pop={unassigned_pop}")
+    non_exempt_pops = [
+        dist_pops[d - 1] for d in range(1, seats + 1) if d not in exempt_districts
+    ]
+    target_pop_int = round(total_pop / seats)
+    dra_spread = (
+        rdapy.calc_population_deviation(max(non_exempt_pops), min(non_exempt_pops), target_pop_int)
+        if len(non_exempt_pops) >= 2
+        else 0.0
+    )
+    if dra_spread > 0.00201:
+        dra_errs.append(
+            f"DRA rdapy.equal spread {dra_spread*100:.4f}% exceeds 0.20% (±0.10% band)"
+        )
+
+    # 4. DRA rdapy.splitting official county-splitting rating (always over 5-digit Census counties).
+    cxd_map: dict[str, list[float]] = {}
+    for uid in unit_ids:
+        cfips = unit_parent_vtd[uid][:5]
+        if cfips not in cxd_map:
+            cxd_map[cfips] = [0.0] * seats
+        d = unit_dist[uid]
+        if 1 <= d <= seats:
+            cxd_map[cfips][d - 1] += float(unit_pop[uid])
+    cxd = [row for row in cxd_map.values() if sum(row) > 0.0]
+    if cxd:
+        sp_raw = rdapy.calc_splitting_metrics(cxd)
+        rc = rdapy.rate_county_splitting(sp_raw["county"], len(cxd), seats)
+        rd = rdapy.rate_district_splitting(sp_raw["district"], len(cxd), seats)
+        dra_splitting_rating = rdapy.rate_splitting(rc, rd)
+    else:
+        dra_splitting_rating = 100
+
+    # 5. Single-pass Karney GeographicLib WGS84 perimeter + DRA rdapy compactness ratings.
+    karney_total_mi = 0.0
+    polsbys: list[float] = []
+    reocks: list[float] = []
+    for d in range(1, seats + 1):
+        d_geoms = geoms_by_dist.get(d, [])
+        if not d_geoms:
+            continue
+        shp = unary_union(d_geoms)
+        area_km2, ext_perim_km, diam_km = get_polygon_attributes(shp, geodesic=True)
+        karney_total_mi += (ext_perim_km * 1000.0 / METERS_PER_MILE) + _karney_interiors_mi(shp)
+        if area_km2 > 0.0 and ext_perim_km > 0.0:
+            polsbys.append(float(rdapy.polsby_formula(area_km2, ext_perim_km)))
+        if area_km2 > 0.0 and diam_km > 0.0:
+            reocks.append(float(rdapy.reock_formula(area_km2, diam_km / 2.0)))
+
+    perim_delta_mi = abs(karney_total_mi - pyproj_total_mi)
+    if perim_delta_mi > 0.05:
+        dra_errs.append(
+            f"Karney GeographicLib perimeter {karney_total_mi:.4f} mi disagrees with "
+            f"pyproj {pyproj_total_mi:.4f} mi (delta={perim_delta_mi:.4f} mi > 0.05 mi)"
+        )
+
+    mean_polsby = sum(polsbys) / len(polsbys) if polsbys else 0.0
+    mean_reock = sum(reocks) / len(reocks) if reocks else 0.0
+    dra_compactness_rating = rdapy.rate_compactness(
+        rdapy.rate_reock(mean_reock), rdapy.rate_polsby(mean_polsby)
+    )
+
+    dra_summary = {
+        "dra_engine": "rdapy+GeographicLib",
+        "live_defaults": live_defaults_status,
+        "rdapy_contiguous": len(disconnected_dists) == 0,
+        "embedded_districts": embedded_dists,
+        "unassigned_vtds": unassigned_vtds,
+        "unassigned_pop": unassigned_pop,
+        "dra_pop_spread_pct": round(dra_spread * 100.0, 4),
+        "karney_geod_mi": round(karney_total_mi, 4),
+        "perim_delta_mi": round(perim_delta_mi, 5),
+        "dra_splitting_rating": int(dra_splitting_rating),
+        "dra_compactness_rating": int(dra_compactness_rating),
+        "mean_polsby": round(mean_polsby, 4),
+        "mean_reock": round(mean_reock, 4),
+    }
+    return dra_summary, dra_errs, dra_warns
+
+
 def verify_state(
     st: str,
     csv_path: Path,
     data_dir: Path = DATA_DIR,
     verbose: bool = False,
+    dra_check: bool = False,
+    live_dra_defaults: bool = True,
 ) -> dict[str, Any]:
     """Independently audits `csv_path` against raw DRA + TIGER data for all 5 FAQ rules."""
     st = st.upper()
@@ -557,6 +785,28 @@ def verify_state(
         geoms_by_dist[unit_dist[uid]].append(unit_geom[uid])
     total_mi, ext_mi, cut_mi = _geod_perimeter_from_geoms(geoms_by_dist)
 
+    dra_summary: dict[str, Any] | None = None
+    if dra_check:
+        dra_summary, dra_errs, dra_warns = _run_dra_engine_check(
+            st=st,
+            seats=info.seats,
+            raw_geoids=raw_geoids,
+            dra_graph=dra_graph,
+            unit_ids=unit_ids,
+            unit_dist=unit_dist,
+            unit_pop=unit_pop,
+            unit_parent_vtd=unit_parent_vtd,
+            adj_map=adj_map,
+            geoms_by_dist=geoms_by_dist,
+            split_vtds_blocks=split_vtds_blocks,
+            exempt_districts=exempt_districts,
+            pyproj_total_mi=total_mi,
+            total_pop=total_pop,
+            live_dra_defaults=live_dra_defaults,
+        )
+        errors.extend(dra_errs)
+        warnings.extend(dra_warns)
+
     passed = len(errors) == 0
     result = {
         "state": st,
@@ -586,39 +836,137 @@ def verify_state(
         "warnings": warnings,
         "csv_path": str(csv_path),
     }
+    if dra_summary is not None:
+        result["dra_check"] = dra_summary
 
     if verbose:
+        dra_suffix = ""
+        if dra_summary is not None:
+            dra_suffix = (
+                f" | DRA[contig={dra_summary['rdapy_contiguous']} "
+                f"spread={dra_summary['dra_pop_spread_pct']:.3f}% "
+                f"Δmi={dra_summary['perim_delta_mi']:.4f} "
+                f"comp={dra_summary['dra_compactness_rating']} "
+                f"split={dra_summary['dra_splitting_rating']} "
+                f"donuts={len(dra_summary['embedded_districts'])}]"
+            )
         print(
             f"[{result['status']}] {st:2s} ({info.seats:2d} seats, {pop_col}): "
             f"perim={total_mi:.4f} mi (cut={cut_mi:.4f} mi) | splits={total_l1_splits}/{info.seats-1} | "
             f"max_dev={max_dev_non_exempt*100:.4f}% | "
-            f"R1={contig_ok} R2={pop_ok} R3={rule3_ok} R4={rule4_ok} R5={rule5_ok}"
+            f"R1={contig_ok} R2={pop_ok} R3={rule3_ok} R4={rule4_ok} R5={rule5_ok}{dra_suffix}",
+            flush=True,
         )
         for err in errors:
-            print(f"    ERROR: {err}")
+            print(f"    ERROR: {err}", flush=True)
         for w in warnings:
-            print(f"    WARN:  {w}")
+            print(f"    WARN:  {w}", flush=True)
     return result
 
 
-def package_uploads(in_dir: Path, out_dir: Path, data_dir: Path) -> int:
+def _verify_worker(task: tuple[str, Path, Path, bool, bool]) -> dict[str, Any]:
+    """Top-level multiprocessing helper for parallel multi-state audits."""
+    st, csv_path, data_dir, dra_check, live_dra_defaults = task
+    return verify_state(
+        st,
+        csv_path,
+        data_dir=data_dir,
+        verbose=False,
+        dra_check=dra_check,
+        live_dra_defaults=live_dra_defaults,
+    )
+
+
+def _print_result_line(r: dict[str, Any]) -> None:
+    """Formats and flushes one verified state summary line."""
+    dra_summary = r.get("dra_check")
+    dra_suffix = ""
+    if dra_summary is not None:
+        dra_suffix = (
+            f" | DRA[contig={dra_summary['rdapy_contiguous']} "
+            f"spread={dra_summary['dra_pop_spread_pct']:.3f}% "
+            f"Δmi={dra_summary['perim_delta_mi']:.4f} "
+            f"comp={dra_summary['dra_compactness_rating']} "
+            f"split={dra_summary['dra_splitting_rating']} "
+            f"donuts={len(dra_summary['embedded_districts'])}]"
+        )
+    print(
+        f"[{r['status']}] {r['state']:2s} ({r['seats']:2d} seats, {r['pop_column']}): "
+        f"perim={r['dra_geod_mi']:.4f} mi (cut={r['internal_cut_mi']:.4f} mi) | "
+        f"splits={r['splits']}/{r['split_limit']} | max_dev={r['max_dev_pct']:.4f}% | "
+        f"R1={r['contiguous']} R2={r['pop_balanced']} R3={r['rule3_ok']} "
+        f"R4={r['rule4_acyclic']} R5={r['rule5_ok']}{dra_suffix}",
+        flush=True,
+    )
+    for err in r["errors"]:
+        print(f"    ERROR: {err}", flush=True)
+    for w in r["warnings"]:
+        print(f"    WARN:  {w}", flush=True)
+
+
+def _audit_all_states(
+    csv_dir: Path,
+    data_dir: Path,
+    *,
+    dra_check: bool = False,
+    live_dra_defaults: bool = True,
+    workers: int = 1,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Audits all 44 states in `csv_dir` (sequentially or via ProcessPoolExecutor)."""
+    from concurrent.futures import ProcessPoolExecutor
+
+    if dra_check and live_dra_defaults:
+        # Warm live dra-types check once in parent before spawning workers.
+        _verify_live_dra_prison_adj_defaults()
+
+    tasks: list[tuple[str, Path, Path, bool, bool]] = []
+    missing: list[str] = []
+    for st in ALL_STATES:
+        src = _find_csv_in_dir(csv_dir, st)
+        if src is None:
+            print(f"[MISSING] {st}: no CSV found in {csv_dir}", file=sys.stderr, flush=True)
+            missing.append(st)
+        else:
+            tasks.append((st, src, data_dir, dra_check, live_dra_defaults))
+
+    results: list[dict[str, Any]] = []
+    if workers > 1 and len(tasks) > 1:
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            for r in ex.map(_verify_worker, tasks):
+                _print_result_line(r)
+                results.append(r)
+    else:
+        for t in tasks:
+            r = _verify_worker(t)
+            _print_result_line(r)
+            results.append(r)
+
+    failed = list(missing) + [r["state"] for r in results if r["status"] != "PASS"]
+    return results, failed
+
+
+def package_uploads(
+    in_dir: Path,
+    out_dir: Path,
+    data_dir: Path,
+    *,
+    dra_check: bool = False,
+    live_dra_defaults: bool = True,
+    workers: int = 1,
+) -> int:
     """Audits all 44 states, copies PASS CSVs to `out_dir`, writes `UPLOAD_CHECKLIST.csv` & zip."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    results: list[dict[str, Any]] = []
-    failed: list[str] = []
-
-    for st in ALL_STATES:
-        src = _find_csv_in_dir(in_dir, st)
-        if src is None:
-            print(f"[MISSING] {st}: no CSV found in {in_dir}", file=sys.stderr)
-            failed.append(st)
-            continue
-        res = verify_state(st, src, data_dir=data_dir, verbose=True)
-        results.append(res)
-        if res["status"] != "PASS":
-            failed.append(st)
-        else:
-            dst = out_dir / upload_csv_filename(st)
+    results, failed = _audit_all_states(
+        in_dir,
+        data_dir,
+        dra_check=dra_check,
+        live_dra_defaults=live_dra_defaults,
+        workers=workers,
+    )
+    for res in results:
+        if res["status"] == "PASS":
+            src = Path(res["csv_path"])
+            dst = out_dir / upload_csv_filename(res["state"])
             if src.resolve() != dst.resolve():
                 shutil.copy2(src, dst)
 
@@ -666,16 +1014,34 @@ def package_uploads(in_dir: Path, out_dir: Path, data_dir: Path) -> int:
 
     pass_cnt = sum(1 for r in results if r["status"] == "PASS")
     tot_mi = sum(r["dra_geod_mi"] for r in results)
-    print(f"\n=== PACKAGE SUMMARY: {pass_cnt}/44 PASS | Total={tot_mi:,.2f} mi | Zip={zip_path} ===")
+    print(f"\n=== PACKAGE SUMMARY: {pass_cnt}/44 PASS | Total={tot_mi:,.2f} mi | Zip={zip_path} ===", flush=True)
     return 1 if failed else 0
 
 
 def main() -> int:
+    import os
+
     parser = argparse.ArgumentParser(description="Independent Dec 15 FAQ verifier & upload packager.")
     parser.add_argument("state", nargs="?", help="State abbreviation (single-state mode)")
     parser.add_argument("csv_path", nargs="?", type=Path, help="Path to DRA CSV (single-state mode)")
     parser.add_argument("--all", type=Path, metavar="DIR", help="Audit all 44 state CSVs in DIR")
     parser.add_argument("--diag", action="store_true", help="Print JSON diagnostic dump")
+    parser.add_argument(
+        "--dra-check",
+        action="store_true",
+        help="Run official DRA rdapy engine, Karney GeographicLib perimeter, and dra-types parity checks",
+    )
+    parser.add_argument(
+        "--offline-dra-defaults",
+        action="store_true",
+        help="Skip live GitHub fetch of dra2020/dra-types/lib/datasets.ts during --dra-check",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=min(4, os.cpu_count() or 1),
+        help="Parallel worker processes for --all and --package (default: min(4, cpu_count))",
+    )
     parser.add_argument(
         "--package",
         nargs=2,
@@ -686,29 +1052,33 @@ def main() -> int:
     parser.add_argument("--json-out", type=Path, help="Write JSON audit report to path")
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR, help="Root data directory")
     args = parser.parse_args()
+    live_defaults = not args.offline_dra_defaults
 
     if args.package:
-        return package_uploads(args.package[0], args.package[1], args.data_dir)
+        return package_uploads(
+            args.package[0],
+            args.package[1],
+            args.data_dir,
+            dra_check=args.dra_check,
+            live_dra_defaults=live_defaults,
+            workers=max(1, args.workers),
+        )
 
     if args.all:
-        results = []
-        fail_states = []
-        for st in ALL_STATES:
-            p = _find_csv_in_dir(args.all, st)
-            if p is None:
-                print(f"[MISSING] {st}: not found in {args.all}")
-                fail_states.append(st)
-                continue
-            r = verify_state(st, p, data_dir=args.data_dir, verbose=True)
-            results.append(r)
-            if r["status"] != "PASS":
-                fail_states.append(st)
+        results, fail_states = _audit_all_states(
+            args.all,
+            args.data_dir,
+            dra_check=args.dra_check,
+            live_dra_defaults=live_defaults,
+            workers=max(1, args.workers),
+        )
         pass_cnt = sum(1 for r in results if r["status"] == "PASS")
         pass_seats = sum(r["seats"] for r in results if r["status"] == "PASS")
         fail_seats = sum(r["seats"] for r in results if r["status"] != "PASS")
         print(
             f"\n=== AUDIT SUMMARY: {pass_cnt}/{len(results)} PASS ({pass_seats} seats) | "
-            f"{len(fail_states)} FAIL ({fail_seats} seats): {','.join(fail_states)} ==="
+            f"{len(fail_states)} FAIL ({fail_seats} seats): {','.join(fail_states)} ===",
+            flush=True,
         )
         if args.json_out:
             args.json_out.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
@@ -717,7 +1087,14 @@ def main() -> int:
     if not args.state or not args.csv_path:
         parser.error("Provide <STATE> <CSV>, --all <DIR>, or --package <IN> <OUT>")
 
-    r = verify_state(args.state, args.csv_path, data_dir=args.data_dir, verbose=True)
+    r = verify_state(
+        args.state,
+        args.csv_path,
+        data_dir=args.data_dir,
+        verbose=True,
+        dra_check=args.dra_check,
+        live_dra_defaults=live_defaults,
+    )
     if args.diag:
         print(json.dumps(r, indent=2))
     if args.json_out:

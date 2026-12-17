@@ -5,6 +5,7 @@ numpy>=1.26
 pyogrio>=0.10
 pyproj>=3.6
 pyshp>=2.3
+rdapy>=3.2
 requests>=2.31
 scipy>=1.13
 shapely>=2.0

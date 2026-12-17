@@ -90,7 +90,7 @@ flowchart TD
 - [`pipeline/state_config.py`](pipeline/state_config.py) — Canonical 44-state parameters (`PRISON_ADJ_STATES`, `MCD_11_STATES`, `TOWN_L1_STATES`, `POP_EXEMPT_WHOLE_L1`), `GraphV3` loader, bipartite cycle finder, and mixed VTD/block CSV I/O.
 - [`pipeline/download_state.py`](pipeline/download_state.py) — Automated DRA `v07`/`v08` VTD + TIGER `COUSUB` / `TABBLOCK20` downloader.
 - [`pipeline/ingest.py`](pipeline/ingest.py) — Builds `graph.txt` v3, runs per-county TIGER `COUSUB` congruence audits, contracts VA enclaved independent cities, optionally splits FAQ 4 non-contiguous land VTDs, and emits `POP_EXEMPT` trailers.
-- [`pipeline/verify.py`](pipeline/verify.py) — Independent raw-data verifier across all 5 Dec 15 FAQ rules (`--all`, `--package`).
+- [`pipeline/verify.py`](pipeline/verify.py) — Independent raw-data verifier across all 5 Dec 15 FAQ rules (`--all`, `--package`, plus `--dra-check` to cross-validate against DRA's official `rdapy` engine, Karney `GeographicLib` WGS84 perimeter, and live `dra2020/dra-types` dataset defaults).
 - [`pipeline/set_partition_ultra.py`](pipeline/set_partition_ultra.py) — HiGHS exact set-partitioning MIP (up to 24,000 columns) with lazy minimal-cycle elimination cuts for both Rule 4 and Rule 5.
 - [`pipeline/polish_mip.py`](pipeline/polish_mip.py) — Unified HiGHS seam MIP (up to 2,800 units), 3-district chain MIP (up to 700 VTDs), and FAQ 4 Tier 2 exact Dinic seam water-block min-cut polisher.
 - [`pipeline/prove_2seat_exact.py`](pipeline/prove_2seat_exact.py) & [`pipeline/prove_kseat_benders.py`](pipeline/prove_kseat_benders.py) — Independent HiGHS SCF 2-seat certifier and `K = 3, 4` forest-cut Benders lower-bound certifier.
