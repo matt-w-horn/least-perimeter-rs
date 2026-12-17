@@ -2360,7 +2360,7 @@ fn lns_pass_3opt_ruin_recreate(
     round_seed: u64,
 ) -> bool {
     let g = ctx.g;
-    if g.seats < 3 || !ctx.ultra {
+    if g.seats < 4 || !ctx.ultra {
         return false;
     }
     let triples = collect_ranked_3opt_triples(g, assign, false, 48, round_seed);
@@ -2857,7 +2857,9 @@ fn lns_pass_open_split_2opt(
     // Compound 3-district block-bridging fallback: when no 2-district border county split
     // improves cut directly, repartitioning a block-bridging triple can open a legal
     // block-merging split while rebalancing population across a 3rd neighboring district.
-    if g.seats >= 3 && !ctx.timed_out() {
+    // Guarded with `g.seats >= 4` so 3-seat subgraphs inside `repartition_3seat_subgraph`
+    // can never mutually recurse.
+    if g.seats >= 4 && !ctx.timed_out() {
         let triples = collect_ranked_3opt_triples(
             g,
             assign,
@@ -3625,6 +3627,68 @@ mod tests {
         // D3 is pop_exempt so it must never appear in any candidate triple.
         let all = collect_ranked_3opt_triples(&g, &assign, false, 10, 0);
         assert_eq!(all, vec![(0, 1, 2)]);
+        Ok(())
+    }
+
+    #[test]
+    fn three_seat_multiblock_ultra_lns_never_recurses() -> Result<()> {
+        // 3 seats across 3 whole counties (3 separate blocks, 0 splits) with 2 VTDs each:
+        // Previously Pass H (g.seats >= 3) invoked `repartition_3seat_subgraph`, which re-entered
+        // `lns_polish_full_plan_with_opts` on the same 3-seat graph until stack overflow.
+        let edges = vec![
+            (0, 1, 10.0),
+            (1, 2, 10.0),
+            (2, 3, 10.0),
+            (3, 4, 10.0),
+            (4, 5, 10.0),
+        ];
+        let mut adj = vec![Vec::new(); 6];
+        for &(u, v, w) in &edges {
+            adj[u].push(PrimalEdge { to: v, w });
+            adj[v].push(PrimalEdge { to: u, w });
+        }
+        let g = StateGraph::from_raw(RawGraphData {
+            n: 6,
+            n_l1: 3,
+            n_l2: 0,
+            seats: 3,
+            lo_pop: 999,
+            hi_pop: 1001,
+            total_pop: 3000,
+            pop: vec![500; 6],
+            l1: vec![0, 0, 1, 1, 2, 2],
+            l2: vec![-1; 6],
+            is_water: vec![false; 6],
+            cx: vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+            cy: vec![0.0; 6],
+            ext_w: vec![10.0; 6],
+            state_ext_w: 60.0,
+            l2_parent_l1: Vec::new(),
+            pop_exempt_whole_l1: vec![false; 3],
+            req_whole_seats_override: None,
+            adj,
+            edges,
+            n_dv: 0,
+            dual_xy: Vec::new(),
+            dual_edges: Vec::new(),
+            has_interior_holes: false,
+            l1_l2s: vec![Vec::new(); 3],
+        })?;
+        let mut assign = vec![0, 0, 1, 1, 2, 2];
+        assert!(g.is_feasible_plan(&assign));
+        let _cut = lns_polish_full_plan_with_opts(
+            &g,
+            &mut assign,
+            LnsOptions {
+                max_rounds: 4,
+                limit_s: 2.0,
+                ultra: true,
+                seed: 7,
+            },
+            None,
+            None,
+        );
+        assert!(g.is_feasible_plan(&assign));
         Ok(())
     }
 }
