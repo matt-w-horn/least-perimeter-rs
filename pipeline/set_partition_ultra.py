@@ -94,22 +94,34 @@ def _load_columns(
     pool_paths: list[Path],
     seed_csvs: list[Path],
     max_cols: int,
+    extra_assigns: list[list[int]] | None = None,
 ) -> list[DistrictCol]:
-    """Loads, deduplicates, and filters candidate columns up to `max_cols`."""
+    """Loads, deduplicates, and filters candidate columns up to `max_cols`.
+
+    Uses VTD-normalized perimeter ratio pruning when `len(cols) > max_cols` so large
+    rural districts and compact urban districts are retained fairly.
+    """
     by_sig: dict[tuple[int, ...], DistrictCol] = {}
     pinned_sigs: set[tuple[int, ...]] = set()
 
-    # Always include exact columns from seed CSVs (and mark them pinned so pruning never drops them).
-    for csv_p in seed_csvs:
-        if not csv_p.exists():
-            continue
-        assign = load_csv_assignment(g, csv_p)
+    def _add_assign(assign: list[int], pin: bool) -> None:
         for d in range(g.seats):
             vtds = [v for v, ad in enumerate(assign) if ad == d]
             col = _build_col(g, vtds)
             if col is not None:
                 by_sig[col.vtds] = col
-                pinned_sigs.add(col.vtds)
+                if pin:
+                    pinned_sigs.add(col.vtds)
+
+    # Always include exact columns from seed CSVs (pinned so pruning never drops them).
+    for csv_p in seed_csvs:
+        if not csv_p.exists():
+            continue
+        _add_assign(load_csv_assignment(g, csv_p), pin=True)
+
+    if extra_assigns:
+        for assign in extra_assigns:
+            _add_assign(assign, pin=True)
 
     # Always include exact whole-county columns for any pop_exempt county (e.g., Cobb GA).
     for c, is_ex in enumerate(g.pop_exempt_whole_l1):
@@ -141,10 +153,22 @@ def _load_columns(
 
     cols = list(by_sig.values())
     if len(cols) > max_cols:
-        # Preserve pinned seed/exempt columns + lowest perimeter-per-VTD / lowest perimeter columns.
         pinned = [c for c in cols if c.vtds in pinned_sigs]
         rest = [c for c in cols if c.vtds not in pinned_sigs]
-        rest.sort(key=lambda c: c.perim_m)
+        # Scale-fair pruning: rank each column by its perimeter relative to the shortest
+        # observed column covering the same VTDs (prevents urban districts crowding out rural).
+        vtd_min = [float("inf")] * g.n
+        for col in cols:
+            pm = col.perim_m
+            for v in col.vtds:
+                if pm < vtd_min[v]:
+                    vtd_min[v] = pm
+
+        def _rel_score(col: DistrictCol) -> float:
+            denom = sum(vtd_min[v] for v in col.vtds) / max(1, len(col.vtds))
+            return col.perim_m / max(1.0, denom)
+
+        rest.sort(key=_rel_score)
         cols = pinned + rest[: max(0, max_cols - len(pinned))]
     return cols
 
@@ -155,6 +179,7 @@ def solve_set_partition(
     time_limit: float = 180.0,
     threads: int = 8,
     max_lazy_rounds: int = 80,
+    warm_assign: list[int] | None = None,
 ) -> tuple[list[int] | None, float, dict[str, int]]:
     """Solves the master set-partitioning MIP with minimal-cycle Rule 4 & Rule 5 lazy cuts."""
     n_cols = len(cols)
@@ -200,8 +225,6 @@ def solve_set_partition(
         np.full(n_cols, highspy.HighsVarType.kInteger),
     )
 
-    # Build sparse rows: (1) VTD coverage = 1, (2) total seats = K, (3) Rule 3 whole seats >= req,
-    # (4) global Rule 4 split ceiling sum_{j} |l1(j)| x_j <= n_l1 + K - 1.
     vtd_to_cols: list[list[int]] = [[] for _ in range(g.n)]
     l1_to_cols: list[list[int]] = [[] for _ in range(g.n_l1)]
     whole_l1_to_cols: list[list[int]] = [[] for _ in range(g.n_l1)]
@@ -213,7 +236,6 @@ def solve_set_partition(
         if col.whole_l1 is not None:
             whole_l1_to_cols[col.whole_l1].append(j)
 
-    # Check every VTD is covered by at least one column.
     if any(not lst for lst in vtd_to_cols):
         return None, float("inf"), {"cols": n_cols, "rounds": 0, "uncovered_vtds": 1}
 
@@ -231,14 +253,11 @@ def solve_set_partition(
         row_lbs.append(rlo)
         row_ubs.append(rhi)
 
-    # 1. Exact VTD coverage.
     for v in range(g.n):
         _add_row([(j, 1.0) for j in vtd_to_cols[v]], 1.0, 1.0)
 
-    # 2. Exact seat count K.
     _add_row([(j, 1.0) for j in range(n_cols)], float(g.seats), float(g.seats))
 
-    # 3. Rule 3 whole-county nesting.
     l1_pops = [0] * g.n_l1
     for v in range(g.n):
         if g.l1[v] >= 0:
@@ -248,7 +267,6 @@ def solve_set_partition(
         if req > 0:
             _add_row([(j, 1.0) for j in whole_l1_to_cols[c]], float(req), float(g.seats))
 
-    # 4. Aggregate Rule 4 split ceiling: sum_j |l1(j)| * x_j <= active_l1 + (seats - 1 - |exempt_l1s|).
     active_l1 = sum(1 for c in range(g.n_l1) if l1_to_cols[c])
     max_total_incidences = active_l1 + (g.seats - 1 - len(exempt_l1s))
     _add_row(
@@ -267,6 +285,23 @@ def solve_set_partition(
         np.array(values, dtype=np.float64),
     )
 
+    # Build optional warm-start primal vector from `warm_assign` so HiGHS starts with a valid incumbent!
+    warm_col_vals: list[float] | None = None
+    if warm_assign is not None and len(warm_assign) == g.n:
+        sig_to_j = {col.vtds: j for j, col in enumerate(cols)}
+        warm_js: list[int] = []
+        for d in range(g.seats):
+            sig = tuple(v for v, ad in enumerate(warm_assign) if ad == d)
+            j = sig_to_j.get(sig)
+            if j is None or ub[j] < 0.5:
+                warm_js = []
+                break
+            warm_js.append(j)
+        if len(warm_js) == g.seats:
+            warm_col_vals = [0.0] * n_cols
+            for j in warm_js:
+                warm_col_vals[j] = 1.0
+
     t0 = time.perf_counter()
     cuts_added = 0
     best_assign: list[int] | None = None
@@ -277,6 +312,10 @@ def solve_set_partition(
         if rem <= 1.0:
             break
         h.setOptionValue("time_limit", rem)
+        if warm_col_vals is not None:
+            init_sol = highspy.HighsSolution()
+            init_sol.col_value = warm_col_vals
+            h.setSolution(init_sol)
         h.run()
         status = h.getModelStatus()
         sol = h.getSolution()
@@ -289,14 +328,12 @@ def solve_set_partition(
         if len(chosen) != g.seats:
             break
 
-        # Check Rule 4 per-block bipartite-forest acyclicity over chosen columns!
         l1_to_chosen: dict[int, set[int]] = defaultdict(set)
         for j in chosen:
             for c in cols[j].l1_touched:
                 l1_to_chosen[c].add(j)
         r4_cycles = find_bipartite_cycles(l1_to_chosen)
 
-        # Check Rule 5 per-block MCD forest acyclicity inside every split county!
         r5_cycles: list[list[int]] = []
         if g.n_l2 > 0:
             for c, ds in l1_to_chosen.items():
@@ -311,7 +348,6 @@ def solve_set_partition(
 
         all_cycles = r4_cycles + r5_cycles
         if not all_cycles:
-            # Valid acyclic solution! Build VTD assignment and verify contiguity.
             assign = [-1] * g.n
             for d, j in enumerate(chosen):
                 for v in cols[j].vtds:
@@ -324,10 +360,8 @@ def solve_set_partition(
                     "rounds": rnd,
                     "cuts_added": cuts_added,
                 }
-            # Fallback no-good cut if disconnected.
             all_cycles = [chosen]
 
-        # Add minimal-cycle elimination cuts: sum_{j in cyc} x_j <= |cyc| - 1 (only 2..6 vars!).
         for cyc in all_cycles:
             idx_arr = np.array(cyc, dtype=np.int32)
             val_arr = np.ones(len(cyc), dtype=np.float64)
@@ -346,7 +380,7 @@ def main() -> int:
     parser.add_argument("state", help="State abbreviation (e.g., OH, CA, GA)")
     parser.add_argument("--pools", nargs="*", type=Path, default=[], help="Rust --dump-pool JSONL files")
     parser.add_argument("--seeds", nargs="*", type=Path, default=[], help="Warm-start DRA CSV files")
-    parser.add_argument("--max-cols", type=int, default=24000, help="Maximum candidate district columns")
+    parser.add_argument("--max-cols", type=int, default=60000, help="Maximum candidate district columns")
     parser.add_argument("--time-limit", type=float, default=180.0, help="HiGHS time limit (seconds)")
     parser.add_argument("--threads", type=int, default=8, help="HiGHS thread count")
     parser.add_argument("--out", type=Path, required=True, help="Output DRA CSV path")
@@ -355,13 +389,22 @@ def main() -> int:
 
     g = load_graph_v3(args.state, args.data_dir)
     cols = _load_columns(g, args.pools, args.seeds, args.max_cols)
+    warm_assign: list[int] | None = None
+    best_seed_mi = float("inf")
+    for csv_p in args.seeds:
+        if csv_p.exists():
+            a = load_csv_assignment(g, csv_p)
+            mi = g.total_perimeter_miles(a)
+            if mi < best_seed_mi:
+                best_seed_mi = mi
+                warm_assign = a
     print(
         f"[set_partition] {args.state.upper()}: loaded {len(cols)} unique columns "
         f"(K={g.seats}, N={g.n}, L1={g.n_l1}, L2={g.n_l2})",
         flush=True,
     )
     assign, perim_mi, stats = solve_set_partition(
-        g, cols, time_limit=args.time_limit, threads=args.threads
+        g, cols, time_limit=args.time_limit, threads=args.threads, warm_assign=warm_assign
     )
     if assign is None:
         print(f"[set_partition] {args.state.upper()}: NO FEASIBLE ACYCLIC PLAN ({stats})", file=sys.stderr)

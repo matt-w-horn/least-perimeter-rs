@@ -13,6 +13,7 @@ use crate::dual_cut::{
 };
 use crate::graph::StateGraph;
 use crate::maxflow::Dinic;
+use crate::power_diagram::solve_geodesic_power_diagram;
 use crate::rule3::{DistrictPool, repartition_3seat_subgraph};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
@@ -2208,28 +2209,36 @@ fn lns_pass_vtd_border_polish(
 }
 
 /// Pass F: 3-district ruin-and-recreate LNS to break Y-junction / triple-point local optima.
-fn lns_pass_3opt_ruin_recreate(
-    ctx: &LnsCtx<'_>,
-    assign: &mut Vec<usize>,
-    cur_cut: &mut f64,
+fn collect_ranked_3opt_triples(
+    g: &StateGraph,
+    assign: &[usize],
+    only_block_bridging: bool,
+    limit: usize,
     round_seed: u64,
-) -> bool {
-    let g = ctx.g;
-    if g.seats < 3 || !ctx.ultra {
-        return false;
+) -> Vec<(usize, usize, usize)> {
+    struct RankedTriple {
+        bridges: bool,
+        is_tri: bool,
+        cut_w: f64,
+        key: (usize, usize, usize),
     }
 
+    let mut pair_cut: HashMap<(usize, usize), f64> = HashMap::new();
     let mut d_adj: Vec<HashSet<usize>> = vec![HashSet::new(); g.seats];
-    for &(u, v, _) in &g.edges {
-        if assign[u] != assign[v] {
-            d_adj[assign[u]].insert(assign[v]);
-            d_adj[assign[v]].insert(assign[u]);
+    for &(u, v, w) in &g.edges {
+        let du = assign[u];
+        let dv = assign[v];
+        if du != dv {
+            d_adj[du].insert(dv);
+            d_adj[dv].insert(du);
+            let key = (du.min(dv), du.max(dv));
+            *pair_cut.entry(key).or_insert(0.0) += w;
         }
     }
 
-    let mut triangles: Vec<(usize, usize, usize)> = Vec::new();
-    let mut paths: Vec<(usize, usize, usize)> = Vec::new();
-    let mut seen_t: HashSet<(usize, usize, usize)> = HashSet::new();
+    let block_id = g.district_blocks(assign);
+    let mut ranked: Vec<RankedTriple> = Vec::new();
+    let mut seen: HashSet<(usize, usize, usize)> = HashSet::new();
 
     for d1 in 0..g.seats {
         if g.district_is_pop_exempt(assign, d1) {
@@ -2246,33 +2255,56 @@ fn lns_pass_3opt_ruin_recreate(
                 let mut arr = [d1, d2, d3];
                 arr.sort_unstable();
                 let key: (usize, usize, usize) = arr.into();
-                if !seen_t.insert(key) {
+                if !seen.insert(key) {
                     continue;
                 }
-                if d_adj[d1].contains(&d3) {
-                    triangles.push(key);
-                } else {
-                    paths.push(key);
+                let bridges = block_id[key.0] != block_id[key.1]
+                    || block_id[key.0] != block_id[key.2]
+                    || block_id[key.1] != block_id[key.2];
+                if only_block_bridging && !bridges {
+                    continue;
                 }
+                let is_tri = d_adj[key.0].contains(&key.1)
+                    && d_adj[key.1].contains(&key.2)
+                    && d_adj[key.0].contains(&key.2);
+                let cut_w = pair_cut.get(&(key.0, key.1)).copied().unwrap_or(0.0)
+                    + pair_cut.get(&(key.1, key.2)).copied().unwrap_or(0.0)
+                    + pair_cut.get(&(key.0, key.2)).copied().unwrap_or(0.0);
+                ranked.push(RankedTriple {
+                    bridges,
+                    is_tri,
+                    cut_w,
+                    key,
+                });
             }
         }
     }
-    triangles.sort_unstable();
-    paths.sort_unstable();
 
-    let mut rng = Rng::new(round_seed ^ 0x3333_7777);
-    let shuffle = |vec: &mut Vec<(usize, usize, usize)>, rng: &mut Rng| {
-        for i in (1..vec.len()).rev() {
-            let j = rng.next_usize(i + 1);
-            vec.swap(i, j);
-        }
-    };
-    shuffle(&mut triangles, &mut rng);
-    shuffle(&mut paths, &mut rng);
-    triangles.extend(paths);
-    triangles.truncate(20);
+    ranked.sort_by(|a, b| {
+        b.bridges
+            .cmp(&a.bridges)
+            .then_with(|| b.is_tri.cmp(&a.is_tri))
+            .then_with(|| b.cut_w.total_cmp(&a.cut_w))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    ranked.truncate(limit);
+    let mut out: Vec<(usize, usize, usize)> = ranked.into_iter().map(|x| x.key).collect();
+    if out.len() > 2 {
+        let rot = (round_seed as usize) % out.len().min(8);
+        out.rotate_left(rot);
+    }
+    out
+}
 
-    for (ti, &(d1, d2, d3)) in triangles.iter().enumerate() {
+fn try_repartition_3opt_triples(
+    ctx: &LnsCtx<'_>,
+    assign: &mut Vec<usize>,
+    cur_cut: &mut f64,
+    triples: &[(usize, usize, usize)],
+    round_seed: u64,
+) -> bool {
+    let g = ctx.g;
+    for (ti, &(d1, d2, d3)) in triples.iter().enumerate() {
         if ctx.timed_out() {
             break;
         }
@@ -2308,9 +2340,109 @@ fn lns_pass_3opt_ruin_recreate(
         for (i, &ov) in map_v.iter().enumerate() {
             cand[ov] = map_d[sub_assign[i]];
         }
+        if let Some(pool) = ctx.pool
+            && g.is_feasible_plan(&cand)
+        {
+            pool.record_plan(g, &cand);
+        }
         if let Some(nc) = ctx.is_legal_improvement(&cand, *cur_cut) {
             ctx.accept(assign, cur_cut, cand, nc);
             return true;
+        }
+    }
+    false
+}
+
+fn lns_pass_3opt_ruin_recreate(
+    ctx: &LnsCtx<'_>,
+    assign: &mut Vec<usize>,
+    cur_cut: &mut f64,
+    round_seed: u64,
+) -> bool {
+    let g = ctx.g;
+    if g.seats < 3 || !ctx.ultra {
+        return false;
+    }
+    let triples = collect_ranked_3opt_triples(g, assign, false, 48, round_seed);
+    try_repartition_3opt_triples(ctx, assign, cur_cut, &triples, round_seed)
+}
+
+/// Dedicated Rule 3 mega-county whole-seat core re-optimizer.
+///
+/// Inside any single county holding `m >= 3` wholly contained districts, there are zero
+/// county-split constraints. Re-tiling those `m` seats via fresh Kantorovich geodesic power
+/// diagrams escapes global honeycomb topology traps that pairwise 2-opt cannot cross.
+fn lns_pass_mega_county_reopt(
+    ctx: &LnsCtx<'_>,
+    assign: &mut Vec<usize>,
+    cur_cut: &mut f64,
+    round_seed: u64,
+) -> bool {
+    let g = ctx.g;
+    if !ctx.ultra || g.seats < 3 || g.n_l1 == 0 {
+        return false;
+    }
+    let mut d_l1: Vec<Option<usize>> = vec![None; g.seats];
+    let mut d_pure = vec![true; g.seats];
+    for (v, &d) in assign.iter().enumerate() {
+        let c = g.l1[v];
+        if c < 0 {
+            continue;
+        }
+        let cu = c as usize;
+        match d_l1[d] {
+            None => d_l1[d] = Some(cu),
+            Some(prev) if prev != cu => d_pure[d] = false,
+            Some(_) => {}
+        }
+    }
+
+    let mut county_whole_ds: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for d in 0..g.seats {
+        if d_pure[d]
+            && let Some(c) = d_l1[d]
+            && !g.pop_exempt_whole_l1[c]
+        {
+            county_whole_ds.entry(c).or_default().push(d);
+        }
+    }
+
+    for (c, whole_ds) in county_whole_ds {
+        if whole_ds.len() < 3 || ctx.timed_out() {
+            continue;
+        }
+        let d_set: HashSet<usize> = whole_ds.iter().copied().collect();
+        let sub_vtds: Vec<usize> = (0..g.n).filter(|&v| d_set.contains(&assign[v])).collect();
+        if sub_vtds.len() < whole_ds.len() * 3 {
+            continue;
+        }
+        let Ok((sub_g, map_v)) = g.extract_subgraph(&sub_vtds, whole_ds.len(), true) else {
+            continue;
+        };
+        let n_pd = if whole_ds.len() >= 6 { 10usize } else { 8usize };
+        for att in 0..n_pd {
+            if ctx.timed_out() {
+                break;
+            }
+            let pseed = round_seed
+                ^ ((c as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                ^ ((att as u64 + 1).wrapping_mul(0x517c_c1b7_2722_0a95));
+            let Some(sub_assign) = solve_geodesic_power_diagram(&sub_g, pseed) else {
+                continue;
+            };
+            let mut cand = assign.clone();
+            for (i, &ov) in map_v.iter().enumerate() {
+                cand[ov] = whole_ds[sub_assign[i]];
+            }
+            if let Some(pool) = ctx.pool
+                && g.is_feasible_plan(&cand)
+            {
+                pool.record_plan(g, &cand);
+            }
+            if let Some(nc) = ctx.is_legal_improvement(&cand, *cur_cut) {
+                ctx.accept(assign, cur_cut, cand, nc);
+                return true;
+            }
         }
     }
     false
@@ -2722,6 +2854,21 @@ fn lns_pass_open_split_2opt(
             }
         }
     }
+    // Compound 3-district block-bridging fallback: when no 2-district border county split
+    // improves cut directly, repartitioning a block-bridging triple can open a legal
+    // block-merging split while rebalancing population across a 3rd neighboring district.
+    if g.seats >= 3 && !ctx.timed_out() {
+        let triples = collect_ranked_3opt_triples(
+            g,
+            assign,
+            true,
+            if ctx.ultra { 16 } else { 6 },
+            round_seed,
+        );
+        if try_repartition_3opt_triples(ctx, assign, cur_cut, &triples, round_seed) {
+            return true;
+        }
+    }
     false
 }
 
@@ -3003,6 +3150,13 @@ pub fn lns_polish_full_plan_with_opts(
 
         if lns_pass_water_units(&ctx, assign, &county_dists, &mut cur_cut) {
             continue;
+        }
+
+        if round % 3 == 0 {
+            let r_seed_m = opts.seed ^ ((round as u64) * 27_449);
+            if lns_pass_mega_county_reopt(&ctx, assign, &mut cur_cut, r_seed_m) {
+                continue;
+            }
         }
 
         let r_seed_f = opts.seed ^ ((round as u64) * 19_997);
@@ -3421,6 +3575,56 @@ mod tests {
         assert_eq!(assign[3], 1); // Dinic cut put water 3 with D1
         assert_eq!(assign[4], 2); // Dinic cut put water 4 with D2
         assert!((new_cut - 7.0).abs() < 1e-6); // 1(0-1) + 5(1-2) + 1(3-4) = 7.0
+        Ok(())
+    }
+
+    #[test]
+    fn ranked_3opt_triples_prioritize_block_bridging_and_skip_pop_exempt() -> Result<()> {
+        // 4 districts across 3 counties:
+        //   County 0 (VTD 0,1) split between D0 and D1 -> Block A = {D0, D1}
+        //   County 1 (VTD 2) whole in D2               -> Block B = {D2}
+        //   County 2 (VTD 3) whole in D3 (pop_exempt)  -> excluded from triples
+        // Edges: D0-D1 (w=50), D1-D2 (w=10), D0-D2 (w=10), D2-D3 (w=100).
+        // Only non-exempt triple is (0, 1, 2) and it bridges Block A <-> Block B.
+        let edges = vec![(0, 1, 50.0), (1, 2, 10.0), (0, 2, 10.0), (2, 3, 100.0)];
+        let mut adj = vec![Vec::new(); 4];
+        for &(u, v, w) in &edges {
+            adj[u].push(PrimalEdge { to: v, w });
+            adj[v].push(PrimalEdge { to: u, w });
+        }
+        let g = StateGraph::from_raw(RawGraphData {
+            n: 4,
+            n_l1: 3,
+            n_l2: 0,
+            seats: 4,
+            lo_pop: 999,
+            hi_pop: 1001,
+            total_pop: 4003,
+            pop: vec![1000, 1000, 1000, 1003],
+            l1: vec![0, 0, 1, 2],
+            l2: vec![-1; 4],
+            is_water: vec![false; 4],
+            cx: vec![0.0, 1.0, 2.0, 3.0],
+            cy: vec![0.0; 4],
+            ext_w: vec![10.0; 4],
+            state_ext_w: 40.0,
+            l2_parent_l1: Vec::new(),
+            pop_exempt_whole_l1: vec![false, false, true],
+            req_whole_seats_override: None,
+            adj,
+            edges,
+            n_dv: 0,
+            dual_xy: Vec::new(),
+            dual_edges: Vec::new(),
+            has_interior_holes: false,
+            l1_l2s: vec![Vec::new(); 3],
+        })?;
+        let assign = vec![0, 1, 2, 3];
+        let bridging = collect_ranked_3opt_triples(&g, &assign, true, 10, 0);
+        assert_eq!(bridging, vec![(0, 1, 2)]);
+        // D3 is pop_exempt so it must never appear in any candidate triple.
+        let all = collect_ranked_3opt_triples(&g, &assign, false, 10, 0);
+        assert_eq!(all, vec![(0, 1, 2)]);
         Ok(())
     }
 }

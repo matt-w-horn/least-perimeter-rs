@@ -1992,11 +1992,13 @@ fn carve_mega_county_core(
         }
 
         let restarts = if m > 800 {
-            if ultra { 6 } else { 4 }
+            if ultra { 12 } else { 4 }
         } else if m > 350 {
-            if ultra { 10 } else { 8 }
+            if ultra { 16 } else { 8 }
         } else if m > 180 {
-            14
+            if ultra { 18 } else { 14 }
+        } else if ultra {
+            22
         } else {
             18
         };
@@ -2137,9 +2139,13 @@ fn solve_subgraph_kway(
         .map(|assign| (sub_g.cut_length(&assign), assign));
 
     let n_pd = if intra_county {
-        if ultra { 3usize } else { 2usize }
+        if ultra {
+            if sub_g.seats >= 3 { 10usize } else { 4usize }
+        } else {
+            2usize
+        }
     } else if best.is_none() || ultra {
-        2usize
+        3usize
     } else {
         0usize
     };
